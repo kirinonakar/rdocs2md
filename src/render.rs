@@ -499,12 +499,7 @@ fn runs(
         }
         if html {
             let mut css = String::new();
-            if let Some(font) = &r.style.font
-                && font.len() < 128
-                && font
-                    .chars()
-                    .all(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '_'))
-            {
+            if let Some(font) = r.style.font.as_deref().filter(|name| safe_font(name)) {
                 let _ = write!(css, "font-family:'{font}';");
             }
             if let Some(size) = &r.style.size
@@ -536,6 +531,37 @@ fn runs(
     }
     out
 }
+
+fn safe_font(font: &str) -> bool {
+    !font.is_empty()
+        && font.len() < 128
+        && font
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '_'))
+}
+
+fn word_html_paragraph(items: &[Run], links: &Properties) -> String {
+    if items.iter().all(|r| {
+        r.text.trim().is_empty()
+            && r.mathml.is_none()
+            && r.latex.is_none()
+            && r.image.as_ref().is_none_or(|image| {
+                !links.contains_key(image) && !links.contains_key(&output::inline_key(image))
+            })
+    }) {
+        let breaks = items
+            .iter()
+            .map(|r| r.text.bytes().filter(|&b| b == b'\n').count())
+            .sum::<usize>();
+        return "<br>".repeat(breaks + 1);
+    }
+    let mut value = runs(items, None, links, true);
+    if items.last().is_some_and(|r| r.text.ends_with('\n')) {
+        value.push_str("<br>");
+    }
+    value
+}
+
 fn hwp3_page(out: &mut String, paper: [i32; 2], page: &Hwp3Page, links: &Properties) -> Result<()> {
     let [w, h] = paper;
     writeln!(
@@ -799,11 +825,28 @@ fn paragraph_css(props: &Properties, preserve_space: bool, left: Option<f32>) ->
         "line-height",
         "font-size",
     ] {
-        if let Some(value) = props
-            .get(key)
-            .and_then(|v| formatting::length(v, !matches!(key, "line-height" | "font-size")))
-        {
+        if let Some(value) = props.get(key).and_then(|v| {
+            if key == "line-height"
+                && props.contains_key("word-paragraph")
+                && (v == "normal" || v.parse::<f64>().is_ok_and(|n| (0.01..=120.).contains(&n)))
+            {
+                Some(v.clone())
+            } else {
+                formatting::length(v, !matches!(key, "line-height" | "font-size"))
+            }
+        }) {
             write!(css, "{key}:{value};")?;
+        }
+    }
+    if props.contains_key("word-paragraph") {
+        if let Some(font) = props.get("font-family").filter(|name| safe_font(name)) {
+            write!(css, "font-family:'{font}';")?;
+        }
+        if let Some(min) = props
+            .get("word-min-line-height")
+            .and_then(|v| formatting::length(v, false))
+        {
+            write!(css, "line-height:max(1.2em, {min});")?;
         }
     }
     if let Some(align) = props.get("align").and_then(|v| formatting::alignment(v)) {
@@ -1348,7 +1391,23 @@ fn html_table(
                 cell_attributes(out, &c.properties, style)?;
             }
             out.push('>');
-            out.push_str(&runs(&c.runs, None, links, styled));
+            if styled && !c.word_paragraphs.is_empty() {
+                for paragraph in &c.word_paragraphs {
+                    let css = paragraph_css(&paragraph.properties, true, None)?;
+                    let content = if paragraph.runs.is_empty() {
+                        "<br>".repeat(paragraph.blank_breaks + 1)
+                    } else {
+                        word_html_paragraph(&c.runs[paragraph.runs.clone()], links)
+                    };
+                    write!(
+                        out,
+                        "<p{} style=\"{css}\">{content}</p>",
+                        direction(&paragraph.properties)
+                    )?;
+                }
+            } else {
+                out.push_str(&runs(&c.runs, None, links, styled));
+            }
             for b in &c.blocks {
                 match b {
                     Block::Paragraph {
@@ -1379,12 +1438,17 @@ fn html_table(
                         } else {
                             format!("h{}", (*heading).min(6))
                         };
-                        let css = paragraph_css(properties, false, None)?;
+                        let word = properties.contains_key("word-paragraph");
+                        let css = paragraph_css(properties, word, None)?;
+                        let content = if word {
+                            word_html_paragraph(items, links)
+                        } else {
+                            runs(items, None, links, true)
+                        };
                         write!(
                             out,
-                            "<{elem}{} style=\"{css}\">{}</{elem}>",
+                            "<{elem}{} style=\"{css}\">{content}</{elem}>",
                             direction(properties),
-                            runs(items, None, links, true)
                         )?;
                     }
                     Block::Paragraph { runs: items, .. } => {
@@ -2061,7 +2125,7 @@ pub fn render_with_layout(
             {
                 continue;
             }
-            if matches!(doc.format.as_str(), "pdf" | "docx" | "hwpx")
+            if (matches!(doc.format.as_str(), "pdf" | "hwpx") || doc.format == "docx" && !html)
                 && let Block::Paragraph {
                     runs, properties, ..
                 } = block
@@ -2142,6 +2206,8 @@ pub fn render_with_layout(
                     };
                     let val = if source_blank {
                         "<br>".into()
+                    } else if html && properties.contains_key("word-paragraph") {
+                        word_html_paragraph(items, links)
                     } else {
                         runs(items, (!use_html).then_some(context), links, html)
                     };

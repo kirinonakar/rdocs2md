@@ -453,6 +453,25 @@ pub struct Cell {
     pub rowspan: Option<usize>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub properties: Properties,
+    #[serde(skip)]
+    #[doc(hidden)]
+    pub word_paragraphs: Vec<WordCellParagraph>,
+}
+
+#[derive(Debug, Clone)]
+pub struct WordCellParagraph {
+    pub(crate) runs: std::ops::Range<usize>,
+    pub(crate) blank_breaks: usize,
+    pub(crate) properties: Properties,
+}
+impl WordCellParagraph {
+    pub(crate) fn estimated_bytes(&self) -> usize {
+        64 + self
+            .properties
+            .iter()
+            .map(|(k, v)| k.len() + v.len() + 64)
+            .sum::<usize>()
+    }
 }
 impl Cell {
     pub fn text(t: impl Into<String>) -> Self {

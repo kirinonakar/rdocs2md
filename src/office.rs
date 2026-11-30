@@ -88,12 +88,27 @@ fn styles(pkg: &mut Package, path: &str, rules: &mut Rules, odf: bool) -> Result
 }
 
 fn read_styles(root: N, rules: &mut Rules, odf: bool) -> Result<()> {
+    if !odf && let Some(defaults) = desc(root, "docDefaults").next() {
+        if let Some(ppr) = child(defaults, "pPrDefault").and_then(|p| child(p, "pPr")) {
+            formatting::word_paragraph(&mut rules.word_default_paragraph, ppr);
+            rules.word_default_spacing.read(ppr);
+        }
+        if let Some(rpr) = child(defaults, "rPrDefault").and_then(|p| child(p, "rPr")) {
+            style_props(rpr, &mut rules.word_default_run);
+        }
+    }
     let mut raw = HashMap::new();
     for n in desc(root, "style") {
         if let Some(id) = attr(n, if odf { "name" } else { "styleId" }) {
             let parent = attr(n, "parent-style-name")
                 .or_else(|| child(n, "basedOn").and_then(|c| attr(c, "val")));
             raw.insert(id, (parent, n));
+            if !odf
+                && attr(n, "type") == Some("paragraph")
+                && matches!(attr(n, "default"), Some("1" | "true" | "on"))
+            {
+                rules.word_default_style = Some(id.into());
+            }
             if let Some(h) = attr(n, "default-outline-level")
                 .and_then(|level| level.parse::<u8>().ok())
                 .filter(|&level| level > 0)
@@ -112,8 +127,9 @@ fn read_styles(root: N, rules: &mut Rules, odf: bool) -> Result<()> {
     for id in raw.keys() {
         let mut chain = Vec::new();
         let mut key = Some(*id);
-        let mut st = Style::default();
-        let mut paragraph = Properties::new();
+        let mut st = rules.word_default_run.clone();
+        let mut paragraph = rules.word_default_paragraph.clone();
+        let mut spacing = rules.word_default_spacing;
         let mut cell = Properties::new();
         let mut table_borders = Properties::new();
         let mut table_cells = Properties::new();
@@ -129,7 +145,12 @@ fn read_styles(root: N, rules: &mut Rules, odf: bool) -> Result<()> {
                 if let Some(parent) = rules.styles.get(k) {
                     st = parent.clone()
                 }
-                paragraph = rules.paragraph_styles.get(k).cloned().unwrap_or_default();
+                if let Some(props) = rules.paragraph_styles.get(k) {
+                    paragraph = props.clone();
+                }
+                if let Some(parent) = rules.word_spacing.get(k) {
+                    spacing = *parent;
+                }
                 cell = rules.cell_styles.get(k).cloned().unwrap_or_default();
                 table_borders = rules.table_borders.get(k).cloned().unwrap_or_default();
                 table_cells = rules.table_cells.get(k).cloned().unwrap_or_default();
@@ -177,6 +198,7 @@ fn read_styles(root: N, rules: &mut Rules, odf: bool) -> Result<()> {
             } else {
                 if let Some(p) = child(node, "pPr") {
                     formatting::word_paragraph(&mut paragraph, p);
+                    spacing.read(p);
                 }
                 if let Some(p) = child(node, "tblPr") {
                     if let Some(edges) = child(p, "tblBorders") {
@@ -190,6 +212,9 @@ fn read_styles(root: N, rules: &mut Rules, odf: bool) -> Result<()> {
             }
         }
         rules.styles.insert(id.to_string(), st);
+        if !odf {
+            rules.word_spacing.insert(id.to_string(), spacing);
+        }
         if let Some(display) = table_display {
             rules.table_display.insert(id.to_string(), display);
         }
@@ -278,6 +303,14 @@ fn ooxml(
             }
             if let Some(p) = types.get("styles") {
                 styles(pkg, p, &mut rules, false)?
+            }
+            if let Some(p) = types.get("settings").filter(|p| pkg.has(p))
+                && let Ok(settings) = pkg.text(p)
+                && let Ok(tree) = xml(&settings)
+            {
+                rules.word_fixed_auto_spacing = child(tree.root_element(), "compat")
+                    .and_then(|n| child(n, "doNotUseHTMLParagraphAutoSpacing"))
+                    .is_some_and(|n| !matches!(attr(n, "val"), Some("0" | "false" | "off")));
             }
             if let Some(p) = types.get("numbering") {
                 let s = pkg.text(p)?;

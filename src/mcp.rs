@@ -363,7 +363,16 @@ fn document_bytes(d: &Document) -> usize {
                 Block::Table { rows } => rows
                     .iter()
                     .flatten()
-                    .map(|cell| runs(&cell.runs) + blocks(&cell.blocks) + 64)
+                    .map(|cell| {
+                        runs(&cell.runs)
+                            + blocks(&cell.blocks)
+                            + 64
+                            + cell
+                                .word_paragraphs
+                                .iter()
+                                .map(WordCellParagraph::estimated_bytes)
+                                .sum::<usize>()
+                    })
                     .sum(),
                 Block::Chart {
                     properties,

@@ -36,7 +36,7 @@ pub fn length(value: &str, negative: bool) -> Option<String> {
     if value == "0" {
         return Some("0".into());
     }
-    for unit in ["pt", "px", "mm", "cm", "in", "em", "%"] {
+    for unit in ["pt", "px", "mm", "cm", "in", "em", "lh", "%"] {
         if let Some(n) = value.strip_suffix(unit)
             && let Ok(n) = n.trim().parse::<f64>()
             && n.abs() <= 10000.
@@ -287,18 +287,100 @@ pub fn word_paragraph(props: &mut Properties, node: N) {
             units(attr(indent, "hanging"), -20.).or_else(|| units(attr(indent, "firstLine"), 20.));
         points(props, "text-indent", first);
     }
-    if let Some(spacing) = child(node, "spacing") {
-        points(props, "margin-top", units(attr(spacing, "before"), 20.));
-        points(props, "margin-bottom", units(attr(spacing, "after"), 20.));
-        let rule = attr(spacing, "lineRule").unwrap_or("auto");
-        if rule == "exact" {
-            points(props, "line-height", units(attr(spacing, "line"), 20.));
-        } else if rule == "auto"
-            && let Some(n) =
-                units(attr(spacing, "line"), 2.4).filter(|n| (1.0..=1000.0).contains(n))
-        {
-            props.insert("line-height".into(), format!("{n}%"));
+}
+
+#[derive(Clone, Copy, Default)]
+enum WordLineRule {
+    #[default]
+    Auto,
+    AtLeast,
+    Exact,
+}
+
+#[derive(Clone, Copy, Default)]
+struct WordParagraphMargin {
+    twips: u32,
+    lines: Option<u32>,
+    automatic: bool,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct WordSpacing {
+    margins: [WordParagraphMargin; 2],
+    line: Option<u32>,
+    rule: WordLineRule,
+}
+
+impl WordSpacing {
+    pub fn read(&mut self, ppr: N) {
+        let Some(spacing) = child(ppr, "spacing") else {
+            return;
+        };
+        let number = |key| {
+            attr(spacing, key)?
+                .parse::<u32>()
+                .ok()
+                .filter(|&n| n <= 24000)
+        };
+        for (margin, [twips, lines, auto]) in self.margins.iter_mut().zip([
+            ["before", "beforeLines", "beforeAutospacing"],
+            ["after", "afterLines", "afterAutospacing"],
+        ]) {
+            if let Some(value) = number(twips) {
+                margin.twips = value;
+            }
+            if let Some(value) = number(lines) {
+                margin.lines = Some(value);
+            }
+            if let Some(value) = attr(spacing, auto) {
+                margin.automatic = matches!(value, "1" | "true" | "on");
+            }
         }
+        self.line = number("line").or(self.line);
+        self.rule = match attr(spacing, "lineRule") {
+            Some("exact") => WordLineRule::Exact,
+            Some("atLeast") => WordLineRule::AtLeast,
+            Some("auto") => WordLineRule::Auto,
+            _ => self.rule,
+        };
+    }
+
+    pub fn apply(self, props: &mut Properties, fixed_auto: bool) {
+        for (i, (key, margin)) in ["margin-top", "margin-bottom"]
+            .into_iter()
+            .zip(self.margins)
+            .enumerate()
+        {
+            let value = if margin.automatic {
+                if fixed_auto {
+                    ["5pt", "10pt"][i]
+                } else {
+                    "1em"
+                }
+                .into()
+            } else if let Some(lines) = margin.lines {
+                format!("{}lh", f64::from(lines) / 100.)
+            } else {
+                format!("{}pt", f64::from(margin.twips) / 20.)
+            };
+            props.insert(key.into(), value);
+        }
+        if let Some(line) = self.line.filter(|&n| n != 0) {
+            match self.rule {
+                WordLineRule::Auto if line != 240 => {
+                    // OOXML multiplies the font's single-line height, not its em box.
+                    props.insert("line-height".into(), (f64::from(line) / 200.).to_string());
+                }
+                WordLineRule::Exact => points(props, "line-height", Some(f64::from(line) / 20.)),
+                WordLineRule::AtLeast => {
+                    points(props, "word-min-line-height", Some(f64::from(line) / 20.))
+                }
+                WordLineRule::Auto => {}
+            }
+        }
+        props
+            .entry("line-height".into())
+            .or_insert_with(|| "normal".into());
     }
 }
 

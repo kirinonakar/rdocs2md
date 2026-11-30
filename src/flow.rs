@@ -12,6 +12,12 @@ pub struct Rules {
     pub table_bytes: std::rc::Rc<std::cell::Cell<usize>>,
     pub objects: HashMap<String, Run>,
     pub styles: HashMap<String, Style>,
+    pub word_default_style: Option<String>,
+    pub word_default_paragraph: Properties,
+    pub word_default_run: Style,
+    pub word_default_spacing: formatting::WordSpacing,
+    pub word_spacing: HashMap<String, formatting::WordSpacing>,
+    pub word_fixed_auto_spacing: bool,
     pub headings: HashMap<String, u8>,
     pub numbers: HashMap<String, HashMap<usize, Option<bool>>>,
     pub rels: HashMap<String, String>,
@@ -400,6 +406,7 @@ impl Flow<'_> {
     }
     pub fn paragraph(&self, n: N) -> Result<Block> {
         let ppr = child(n, "pPr");
+        let word = self.kind == "docx";
         let hwpx_style = if self.kind == "hwpx" {
             attr(n, "paraPrIDRef")
         } else {
@@ -409,10 +416,23 @@ impl Flow<'_> {
             .and_then(|p| child(p, "pStyle"))
             .and_then(|s| attr(s, "val"))
             .or_else(|| attr(n, "style-name"))
+            .or_else(|| {
+                if word {
+                    self.rules.word_default_style.as_deref()
+                } else {
+                    None
+                }
+            })
             .unwrap_or("");
         let mut runs = Vec::new();
         let state = Run {
-            style: self.rules.styles.get(style_id).cloned().unwrap_or_default(),
+            style: self.rules.styles.get(style_id).cloned().unwrap_or_else(|| {
+                if word {
+                    self.rules.word_default_run.clone()
+                } else {
+                    Style::default()
+                }
+            }),
             ..Run::default()
         };
         self.inline(n, &state, &mut runs)?;
@@ -488,11 +508,37 @@ impl Flow<'_> {
             .paragraph_styles
             .get(attr(n, "paraPrIDRef").unwrap_or(style_id))
             .cloned()
-            .unwrap_or_default();
-        if self.kind == "docx"
-            && let Some(p) = ppr
-        {
-            formatting::word_paragraph(&mut props, p);
+            .unwrap_or_else(|| {
+                if word {
+                    self.rules.word_default_paragraph.clone()
+                } else {
+                    Properties::new()
+                }
+            });
+        if word {
+            let mut spacing = self
+                .rules
+                .word_spacing
+                .get(style_id)
+                .copied()
+                .unwrap_or(self.rules.word_default_spacing);
+            let mut mark = state.style.clone();
+            if let Some(p) = ppr {
+                formatting::word_paragraph(&mut props, p);
+                spacing.read(p);
+                if let Some(rpr) = child(p, "rPr") {
+                    style_props(rpr, &mut mark);
+                }
+            }
+            spacing.apply(&mut props, self.rules.word_fixed_auto_spacing);
+            props.insert(
+                "font-size".into(),
+                mark.size.unwrap_or_else(|| "11pt".into()),
+            );
+            if let Some(font) = mark.font {
+                props.insert("font-family".into(), font);
+            }
+            props.insert("word-paragraph".into(), "true".into());
         }
         if matches!(attr(n, "pageBreak"), Some("1" | "true"))
             || self.kind != "docx"
@@ -600,6 +646,16 @@ impl Flow<'_> {
                 };
                 let discard_spacers = matches!(self.kind, "hwpx" | "docx");
                 if discard_spacers && !has_content(&runs) {
+                    if self.kind == "docx" {
+                        c.word_paragraphs.push(WordCellParagraph {
+                            runs: c.runs.len()..c.runs.len(),
+                            blank_breaks: runs
+                                .iter()
+                                .map(|r| r.text.bytes().filter(|&b| b == b'\n').count())
+                                .sum(),
+                            properties,
+                        });
+                    }
                     continue;
                 }
                 let align = properties
@@ -616,10 +672,24 @@ impl Flow<'_> {
                 } else {
                     i > 0
                 } {
-                    push_run(&mut c.runs, Run::text("\n"))
+                    if self.kind == "docx" {
+                        c.runs.push(Run::text("\n"));
+                    } else {
+                        push_run(&mut c.runs, Run::text("\n"));
+                    }
                 }
-                for r in runs {
-                    push_run(&mut c.runs, r)
+                if self.kind == "docx" {
+                    let start = c.runs.len();
+                    c.runs.extend(runs);
+                    c.word_paragraphs.push(WordCellParagraph {
+                        runs: start..c.runs.len(),
+                        blank_breaks: 0,
+                        properties,
+                    });
+                } else {
+                    for r in runs {
+                        push_run(&mut c.runs, r)
+                    }
                 }
             }
             if aligned && let Some(align) = common_align {
@@ -868,6 +938,10 @@ impl Flow<'_> {
                     serde_json::to_vec(&c)?.len() + 256 * (1 + c.runs.len())
                 } else {
                     256 + c.runs.iter().map(|r| r.text.len() + 256).sum::<usize>()
+                        + c.word_paragraphs
+                            .iter()
+                            .map(WordCellParagraph::estimated_bytes)
+                            .sum::<usize>()
                 };
                 bytes = bytes.saturating_add(repeat.saturating_mul(cost));
                 if bytes.saturating_mul(count) > PART_LIMIT
@@ -976,7 +1050,7 @@ impl Flow<'_> {
                 }
             } else {
                 let block = self.paragraph(n)?;
-                if !matches!(self.kind, "hwpx" | "docx")
+                if self.kind != "hwpx"
                     || matches!(&block, Block::Paragraph { runs, properties, .. }
                         if has_content(runs) || properties.get("break-before").is_some_and(|v| v == "page"))
                 {

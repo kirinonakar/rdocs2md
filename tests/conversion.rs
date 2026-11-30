@@ -1827,7 +1827,7 @@ fn hwpx_keeps_real_underlines_and_ignores_blank_paragraphs() {
 }
 
 #[test]
-fn docx_empty_spacer_tables_and_paragraphs_are_omitted() {
+fn docx_html_preserves_blank_lines_without_reinstating_spacer_tables() {
     let doc = convert(&package(&[
         ("[Content_Types].xml", r#"<Types><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#),
         ("_rels/.rels", r#"<Relationships><Relationship Id="a" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#),
@@ -1837,6 +1837,40 @@ fn docx_empty_spacer_tables_and_paragraphs_are_omitted() {
         md(&doc).trim(),
         "Before\n\n| Real table |\n| --- |\n\nAfter"
     );
+    let html = render(&doc, "html", "hybrid", &Properties::new()).unwrap();
+    assert_eq!(html.matches("<table").count(), 1);
+    assert_eq!(html.matches("><br></p>").count(), 1);
+    assert!(html.find("Before").unwrap() < html.find("><br></p>").unwrap());
+    assert!(html.find("><br></p>").unwrap() < html.find("Real table").unwrap());
+}
+
+#[test]
+fn docx_html_uses_word_spacing_in_body_and_table_paragraphs() {
+    let doc = convert(&package(&[
+        ("[Content_Types].xml", "<Types><Override PartName='/word/document.xml' ContentType='application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml'/></Types>"),
+        ("_rels/.rels", "<Relationships><Relationship Id='r' Type='rel/officeDocument' Target='word/document.xml'/></Relationships>"),
+        ("word/_rels/document.xml.rels", "<Relationships><Relationship Id='s' Type='rel/styles' Target='styles.xml'/><Relationship Id='p' Type='rel/settings' Target='settings.xml'/></Relationships>"),
+        ("word/styles.xml", "<styles><docDefaults><pPrDefault><pPr><spacing after='160' line='276'/></pPr></pPrDefault><rPrDefault><rPr><sz val='22'/></rPr></rPrDefault></docDefaults><style type='paragraph' default='1' styleId='Normal'><pPr><spacing after='40'/></pPr></style><style type='paragraph' styleId='Minimum'><basedOn val='Normal'/><pPr><spacing line='400' lineRule='atLeast'/></pPr></style></styles>"),
+        ("word/settings.xml", "<settings><compat><doNotUseHTMLParagraphAutoSpacing/></compat></settings>"),
+        ("word/document.xml", "<document><body><p><r><t>Default paragraph</t></r></p><p><pPr><spacing beforeAutospacing='1' afterAutospacing='1' line='240'/><rPr><sz val='32'/></rPr></pPr><r><t xml:space='preserve'> </t></r></p><p><pPr><spacing line='360' lineRule='exact'/><rPr><sz val='36'/></rPr></pPr><r><br/><br/></r></p><p><pPr><pStyle val='Minimum'/><spacing line='480'/></pPr><r><t>At least</t><br/></r></p><tbl><tr><tc><p><r><t>First cell line</t></r></p><p><pPr><spacing line='240'/><rPr><sz val='28'/></rPr></pPr></p><p><r><t>Last cell line</t></r></p></tc></tr></tbl></body></document>"),
+    ]), false).unwrap();
+    for layout in [HtmlLayout::Flow, HtmlLayout::Document] {
+        let html = render_with_layout(&doc, "html", "hybrid", layout, &Properties::new()).unwrap();
+        for text in [
+            "margin-top:0pt;margin-bottom:2pt;line-height:1.38;font-size:11pt;",
+            "margin-top:5pt;margin-bottom:10pt;line-height:normal;font-size:16pt;\"><br></p>",
+            "line-height:18pt;font-size:18pt;\"><br><br><br></p>",
+            "line-height:max(1.2em, 24pt);",
+            "<br></span><br></p>",
+            "line-height:normal;font-size:14pt;\"><br></p>",
+        ] {
+            assert!(html.contains(text), "{text} missing from {html}");
+        }
+        let first = html.find("First cell line").unwrap();
+        let last = html.find("Last cell line").unwrap();
+        assert!(html[first..last].contains("><br></p>"));
+    }
+    assert!(md(&doc).contains("| First cell line<br>Last cell line |"));
 }
 #[test]
 #[ignore = "run tests/fetch-samples.ps1 once and then cargo test -- --ignored"]
