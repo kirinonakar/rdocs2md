@@ -204,6 +204,9 @@ pub struct Section {
     pub document_paper: Option<DocumentPaper>,
     #[serde(skip)]
     #[doc(hidden)]
+    pub word_page_parts: Option<WordPageParts>,
+    #[serde(skip)]
+    #[doc(hidden)]
     pub hwp5_layout: Option<Box<Hwp5Layout>>,
     #[serde(skip)]
     #[doc(hidden)]
@@ -216,10 +219,18 @@ pub struct Hwp5Layout {
     pub(crate) page_starts: std::collections::BTreeSet<usize>,
 }
 
+#[derive(Clone, Copy)]
 pub struct DocumentPaper {
     pub(crate) size: [u32; 2],
     // Top, right, bottom, left, in hundredths of a point.
     pub(crate) padding: [u32; 4],
+}
+
+pub struct WordPageParts {
+    pub(crate) header: usize,
+    pub(crate) footer: usize,
+    pub(crate) offsets: [u32; 2],
+    pub(crate) variant: &'static str,
 }
 
 impl DocumentPaper {
@@ -243,6 +254,7 @@ pub(crate) struct SlideFrame {
     pub size: [f64; 2],
     pub blocks: std::ops::Range<usize>,
     pub shape: Option<SlideShape>,
+    pub graphic: Option<String>,
     pub text: SlideText,
 }
 
@@ -315,7 +327,8 @@ impl Section {
             if properties.get("break-before").is_some_and(|v| v == "page")
                 && !self.blocks.is_empty()
             {
-                let next = Section::new("page", &self.source);
+                let mut next = Section::new("page", &self.source);
+                next.document_paper = self.document_paper;
                 self.kind = "page".into();
                 pages.push(std::mem::replace(&mut self, next));
             }
@@ -339,7 +352,8 @@ impl Section {
                             properties: properties.clone(),
                         })
                     }
-                    let next = Section::new("page", &self.source);
+                    let mut next = Section::new("page", &self.source);
+                    next.document_paper = self.document_paper;
                     self.kind = "page".into();
                     pages.push(std::mem::replace(&mut self, next));
                 } else {
@@ -386,7 +400,15 @@ pub enum Block {
     Table {
         rows: Vec<Vec<Cell>>,
     },
+    Chart {
+        properties: Properties,
+        blocks: Vec<Block>,
+        #[serde(skip)]
+        graphic: Option<ChartGraphic>,
+    },
 }
+#[derive(Debug, Clone)]
+pub struct ChartGraphic(pub(crate) String);
 fn is_zero(n: &u8) -> bool {
     *n == 0
 }
@@ -589,6 +611,7 @@ pub fn image_sources(d: &Document) -> std::collections::BTreeSet<String> {
                         visit(&c.blocks, names)
                     }
                 }
+                Block::Chart { blocks, .. } => visit(blocks, names),
             }
         }
     }

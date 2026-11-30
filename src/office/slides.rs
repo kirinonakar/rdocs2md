@@ -1,12 +1,12 @@
 use super::relationships;
 use crate::{flow::Flow, formatting, model::*, package::*};
-use std::collections::HashMap;
+use std::{borrow::Cow, collections::HashMap};
 
-pub(super) type Palette = HashMap<String, String>;
+pub(crate) type Palette = HashMap<String, String>;
 type Matrix = [f64; 6];
 pub(super) const IDENTITY: Matrix = [1., 0., 0., 1., 0., 0.];
 
-pub(super) fn palette(pkg: &mut Package, path: Option<&String>) -> Result<Palette> {
+pub(crate) fn palette(pkg: &mut Package, path: Option<&String>) -> Result<Palette> {
     let Some(path) = path else {
         return Ok(Palette::new());
     };
@@ -32,16 +32,34 @@ fn color(node: N, palette: &Palette) -> Option<String> {
     match tag(value) {
         "srgbClr" => formatting::color(attr(value, "val")?),
         "schemeClr" => {
-            let key = match attr(value, "val")? {
+            let key = attr(value, "val")?;
+            let default = match key {
                 "bg1" => "lt1",
                 "bg2" => "lt2",
                 "tx1" => "dk1",
                 "tx2" => "dk2",
                 key => key,
             };
-            palette.get(key).cloned()
+            palette.get(key).or_else(|| palette.get(default)).cloned()
         }
         _ => None,
+    }
+}
+
+fn color_map(root: N) -> Option<N> {
+    child(root, "clrMapOvr")
+        .and_then(|n| child(n, "overrideClrMapping"))
+        .or_else(|| child(root, "clrMap"))
+}
+
+fn apply_color_map(colors: &mut Palette, theme: &Palette, map: N) {
+    for name in [
+        "bg1", "bg2", "tx1", "tx2", "accent1", "accent2", "accent3", "accent4", "accent5",
+        "accent6", "hlink", "folHlink",
+    ] {
+        if let Some(color) = attr(map, name).and_then(|key| theme.get(key)) {
+            colors.insert(name.into(), color.clone());
+        }
     }
 }
 
@@ -143,6 +161,8 @@ fn placeholder(n: N<'_>) -> Option<(&str, &str)> {
 #[derive(Default)]
 pub(super) struct Template {
     placeholders: Vec<(String, String, Placement, SlideText)>,
+    theme: Palette,
+    colors: Palette,
     pub background: Option<String>,
 }
 
@@ -169,19 +189,49 @@ impl Template {
             })
     }
 
-    pub(super) fn read(pkg: &mut Package, path: &str, palette: &Palette) -> Result<Self> {
+    pub(super) fn colors<'a>(&'a self, slide: N, fallback: &'a Palette) -> Cow<'a, Palette> {
+        let colors = if self.colors.is_empty() {
+            fallback
+        } else {
+            &self.colors
+        };
+        if let Some(map) = color_map(slide) {
+            let mut mapped = colors.clone();
+            let theme = if self.theme.is_empty() {
+                fallback
+            } else {
+                &self.theme
+            };
+            apply_color_map(&mut mapped, theme, map);
+            Cow::Owned(mapped)
+        } else {
+            Cow::Borrowed(colors)
+        }
+    }
+
+    pub(super) fn read(pkg: &mut Package, path: &str, fallback: &Palette) -> Result<Self> {
         let (_, types) = relationships(pkg, path)?;
-        let mut template = Self::default();
-        for source in types
-            .get("slideMaster")
-            .map(String::as_str)
-            .into_iter()
-            .chain([path])
+        let master = types.get("slideMaster").filter(|p| pkg.has(p));
+        let mut theme = fallback.clone();
+        if let Some(master) = master
+            && let Ok((_, types)) = relationships(pkg, master)
+            && let Ok(colors) = palette(pkg, types.get("theme"))
         {
+            theme.extend(colors);
+        }
+        let mut template = Self {
+            colors: theme.clone(),
+            theme,
+            ..Self::default()
+        };
+        for source in master.map(String::as_str).into_iter().chain([path]) {
             let source = pkg.text(source)?;
             let tree = xml(&source)?;
             let root = tree.root_element();
-            template.background = background(root, palette).or(template.background);
+            if let Some(map) = color_map(root) {
+                apply_color_map(&mut template.colors, &template.theme, map);
+            }
+            template.background = background(root, &template.colors).or(template.background);
             for n in child(root, "cSld")
                 .and_then(|n| child(n, "spTree"))
                 .into_iter()
@@ -304,11 +354,26 @@ pub(super) struct SlideReader<'a, 'b> {
     pub flow: &'a Flow<'b>,
     pub template: &'a Template,
     pub palette: &'a Palette,
+    pub charts: HashMap<roxmltree::NodeId, super::charts::Chart>,
 }
 
 impl SlideReader<'_, '_> {
+    pub(super) fn blocks(&mut self, n: N, blocks: &mut Vec<Block>) -> Result<Option<String>> {
+        if tag(n) == "grpSp" {
+            for n in n.children().filter(|n| n.is_element()) {
+                self.blocks(n, blocks)?;
+            }
+        } else if let Some(chart) = self.charts.remove(&n.id()) {
+            blocks.extend(chart.blocks);
+            return Ok(chart.graphic);
+        } else {
+            self.flow.blocks(n, blocks)?;
+        }
+        Ok(None)
+    }
+
     pub(super) fn collect(
-        &self,
+        &mut self,
         n: N,
         parent: Matrix,
         blocks: &mut Vec<Block>,
@@ -337,7 +402,7 @@ impl SlideReader<'_, '_> {
             }
         }
         let start = blocks.len();
-        self.flow.blocks(n, blocks)?;
+        let graphic = self.blocks(n, blocks)?;
         if !matches!(tag(n), "sp" | "pic" | "graphicFrame" | "cxnSp") {
             return Ok(());
         }
@@ -348,6 +413,7 @@ impl SlideReader<'_, '_> {
                     .iter()
                     .any(|r| r.image.is_some() || r.mathml.is_some() || !r.text.trim().is_empty()),
                 Block::Table { rows } => !rows.is_empty(),
+                Block::Chart { blocks, .. } => !blocks.is_empty(),
             });
             let decoration = shape(n, self.palette);
             let place_content = has_content && p.w > 0. && p.h > 0.;
@@ -357,6 +423,7 @@ impl SlideReader<'_, '_> {
                     size: [p.w, p.h],
                     blocks: start..if place_content { blocks.len() } else { start },
                     shape: decoration,
+                    graphic,
                     text: text_style(
                         n,
                         template.map(|(_, _, _, t)| t),

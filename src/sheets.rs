@@ -1,5 +1,29 @@
-use crate::{flow::style_props, formatting, model::*, package::*};
+use crate::{
+    flow::{Flow, Rules, style_props},
+    formatting,
+    model::*,
+    office::{charts as office_charts, part_relationships, slides},
+    package::*,
+};
 use std::collections::{HashMap, HashSet};
+mod charts;
+use charts::{ChartSources, WorksheetTracks};
+
+pub(crate) const INDEXED_COLORS: [&str; 56] = [
+    "#000000", "#FFFFFF", "#FF0000", "#00FF00", "#0000FF", "#FFFF00", "#FF00FF", "#00FFFF",
+    "#800000", "#008000", "#000080", "#808000", "#800080", "#008080", "#C0C0C0", "#808080",
+    "#9999FF", "#993366", "#FFFFCC", "#CCFFFF", "#660066", "#FF8080", "#0066CC", "#CCCCFF",
+    "#000080", "#FF00FF", "#FFFF00", "#00FFFF", "#800080", "#800000", "#008080", "#0000FF",
+    "#00CCFF", "#CCFFFF", "#CCFFCC", "#FFFF99", "#99CCFF", "#FF99CC", "#CC99FF", "#FFCC99",
+    "#3366FF", "#33CCCC", "#99CC00", "#FFCC00", "#FF9900", "#FF6600", "#666699", "#969696",
+    "#003366", "#339966", "#003300", "#333300", "#993300", "#993366", "#333399", "#333333",
+];
+
+pub(crate) fn indexed_color(index: usize) -> Option<&'static str> {
+    INDEXED_COLORS
+        .get(if index < 8 { index } else { index - 8 })
+        .copied()
+}
 
 pub(crate) fn record_hidden_axis(sec: &mut Section, key: &str, axis: &SectionRange) {
     if !axis.0.is_empty() {
@@ -35,7 +59,7 @@ pub(crate) fn ods_axis_hidden(axis: N, sheet: N) -> bool {
             })
 }
 
-fn address_label(r: usize, mut c: usize) -> String {
+pub(super) fn address_label(r: usize, mut c: usize) -> String {
     let mut letters = Vec::new();
     loop {
         letters.push(char::from(b'A' + (c % 26) as u8));
@@ -153,20 +177,81 @@ struct XlsxStyle {
     font: Style,
 }
 
-fn xlsx_color(node: N) -> Option<String> {
-    let value = attr(node, "rgb")?;
-    formatting::color(if value.len() == 8 {
+fn xlsx_rgb(value: &str) -> Option<String> {
+    let rgb = if value.len() == 8 {
         value.get(2..)?
     } else {
         value
-    })
+    };
+    (rgb.len() == 6).then(|| formatting::color(rgb)).flatten()
 }
 
-fn xlsx_styles(root: N) -> Vec<XlsxStyle> {
+fn tint(color: String, factor: f64) -> Option<String> {
+    let hex = color.strip_prefix('#')?;
+    let rgb = [0, 2, 4].map(|i| {
+        u8::from_str_radix(hex.get(i..i + 2).unwrap_or_default(), 16).map(|n| f64::from(n) / 255.)
+    });
+    let [r, g, b] = rgb;
+    let [r, g, b] = [r.ok()?, g.ok()?, b.ok()?];
+    let (min, max) = (r.min(g).min(b), r.max(g).max(b));
+    let light = (min + max) / 2.;
+    let next = if factor < 0. {
+        light * (1. + factor)
+    } else {
+        light + (1. - light) * factor
+    };
+    let span = light.min(1. - light);
+    let scale = if span > 0. {
+        next.min(1. - next) / span
+    } else {
+        0.
+    };
+    let [r, g, b] = [r, g, b].map(|n| ((next + (n - light) * scale) * 255.).round() as u8);
+    Some(format!("#{r:02X}{g:02X}{b:02X}"))
+}
+
+fn xlsx_styles(root: N, theme: &slides::Palette) -> Vec<XlsxStyle> {
     let entries = |group, name| {
         child(root, group)
             .into_iter()
             .flat_map(move |n| n.children().filter(move |c| tag(*c) == name))
+    };
+    let indexed: Vec<_> = desc(root, "indexedColors")
+        .next()
+        .into_iter()
+        .flat_map(|n| n.children().filter(|n| tag(*n) == "rgbColor"))
+        .map(|n| attr(n, "rgb").and_then(xlsx_rgb))
+        .collect();
+    let color = |n: N| {
+        let index = |key| attr(n, key).and_then(|n| n.parse::<usize>().ok());
+        let base = attr(n, "rgb")
+            .and_then(xlsx_rgb)
+            .or_else(|| {
+                let index = index("indexed")?;
+                if index >= 64 {
+                    return None;
+                }
+                indexed
+                    .get(index)
+                    .cloned()
+                    .flatten()
+                    .or_else(|| indexed_color(index).map(str::to_owned))
+            })
+            .or_else(|| {
+                let key = [
+                    "lt1", "dk1", "lt2", "dk2", "accent1", "accent2", "accent3", "accent4",
+                    "accent5", "accent6", "hlink", "folHlink",
+                ]
+                .get(index("theme")?)?;
+                theme.get(*key).cloned()
+            })?;
+        if let Some(amount) =
+            formatting::units(attr(n, "tint"), 1.).filter(|&n| (-1. ..=1.).contains(&n) && n != 0.)
+        {
+            tint(base, amount)
+        } else {
+            Some(base)
+        }
     };
     let borders: Vec<_> = entries("borders", "border")
         .map(|node| {
@@ -187,7 +272,7 @@ fn xlsx_styles(root: N) -> Vec<XlsxStyle> {
                     Some("thin") => ("1px", "solid"),
                     _ => continue,
                 };
-                let shade = child(edge, "color").and_then(xlsx_color);
+                let shade = child(edge, "color").and_then(color);
                 props.insert(
                     key.into(),
                     formatting::border(style, width, shade.as_deref()),
@@ -201,7 +286,7 @@ fn xlsx_styles(root: N) -> Vec<XlsxStyle> {
             child(n, "patternFill")
                 .filter(|p| attr(*p, "patternType") == Some("solid"))
                 .and_then(|p| child(p, "fgColor"))
-                .and_then(xlsx_color)
+                .and_then(color)
         })
         .collect();
     let fonts: Vec<_> = entries("fonts", "font")
@@ -213,7 +298,7 @@ fn xlsx_styles(root: N) -> Vec<XlsxStyle> {
                 .map(str::to_owned);
             font.size = formatting::units(child(n, "sz").and_then(|n| attr(n, "val")), 1.)
                 .map(|n| format!("{n}pt"));
-            font.color = child(n, "color").and_then(xlsx_color);
+            font.color = child(n, "color").and_then(color);
             font
         })
         .collect();
@@ -260,6 +345,7 @@ pub fn xlsx(
     rels: &HashMap<String, String>,
     types: &HashMap<String, String>,
     range: Option<&SectionRange>,
+    images: bool,
 ) -> Result<Document> {
     if tag(root) != "workbook" {
         return Err("invalid Excel workbook".into());
@@ -288,13 +374,16 @@ pub fn xlsx(
             }
         }
         if let Some(root) = x.root().first_element_child() {
-            xf = xlsx_styles(root);
+            let theme = slides::palette(pkg, types.get("theme")).unwrap_or_default();
+            xf = xlsx_styles(root, &theme);
         }
     }
     let mut text_budget = 0usize;
     let epoch1904 = child(root, "workbookPr")
         .is_some_and(|n| matches!(attr(n, "date1904"), Some("1" | "true")));
     let sheets: Vec<_> = desc(root, "sheet").collect();
+    let mut chart_sources = ChartSources::new(&sheets, rels, &shared, &xf, epoch1904);
+    let mut chart_budget = (0, 0);
     for i in section_indices(range, sheets.len())? {
         let sheet = sheets[i];
         let path = attr(sheet, "id")
@@ -310,12 +399,12 @@ pub fn xlsx(
                 sec.properties.insert("hidden".into(), "true".into());
             }
         }
-        let parts = crate::office::relationships(pkg, path)?.0;
+        let parts = part_relationships(pkg, path)?;
         let mut links = HashMap::new();
         for link in desc(x.root(), "hyperlink") {
             if let Some(pos) = attr(link, "ref") {
                 let to = attr(link, "id")
-                    .and_then(|id| parts.get(id))
+                    .and_then(|id| parts.ids.get(id))
                     .cloned()
                     .or_else(|| attr(link, "location").map(|v| format!("#{v}")));
                 if let Some(to) = to {
@@ -426,9 +515,9 @@ pub fn xlsx(
                     .and_then(|i| xf.get(i))
                 {
                     let id = &style.number_format;
-                    if let Ok(num) = raw.parse::<f64>()
-                        && let Some(value) = display_number(num, id, epoch1904)
-                        && typ == "n"
+                    if typ == "n"
+                        && let (Ok(num), Ok(format)) = (raw.parse::<f64>(), id.parse::<u16>())
+                        && let Some(value) = display_number(num, format, epoch1904)
                     {
                         c.runs[0].text = value;
                         c.properties.insert("raw_value".into(), raw.into());
@@ -453,6 +542,63 @@ pub fn xlsx(
             }
         }
         grid.flush(&mut sec);
+        let mut drawings = Vec::new();
+        let mut tracks = None;
+        for path in
+            desc(x.root(), "drawing").filter_map(|n| parts.object(attr(n, "id")?, "drawing"))
+        {
+            crate::limits::check_request()?;
+            let parsed = xlsx_drawings(
+                pkg,
+                path,
+                &mut drawings,
+                &mut text_budget,
+                |pkg, anchor, frame, chart_path| {
+                    let chart = office_charts::read_with_sources(
+                        pkg,
+                        chart_path,
+                        images,
+                        &mut chart_budget,
+                        |pkg, reference, numeric| {
+                            chart_sources.points(
+                                pkg,
+                                (&sec.title, x.root_element()),
+                                reference,
+                                numeric,
+                            )
+                        },
+                    );
+                    let chart = match chart {
+                        Ok(Some(chart)) => chart,
+                        Ok(None) => return Ok(None),
+                        Err(_) => {
+                            crate::limits::check_request()?;
+                            doc.warn("Some worksheet chart data could not be read.");
+                            return Ok(None);
+                        }
+                    };
+                    let [width, height] = tracks
+                        .get_or_insert_with(|| WorksheetTracks::read(x.root_element()))
+                        .chart_size(anchor, frame);
+                    let mut properties = worksheet_anchor(anchor);
+                    properties.insert("source".into(), chart_path.into());
+                    properties.insert("width-pt".into(), width.to_string());
+                    properties.insert("height-pt".into(), height.to_string());
+                    Ok(Some(Block::Chart {
+                        properties,
+                        blocks: chart.blocks,
+                        graphic: chart.graphic.map(ChartGraphic),
+                    }))
+                },
+            );
+            if parsed.is_err() {
+                crate::limits::check_request()?;
+                doc.warn("Some worksheet drawings could not be read.");
+            }
+        }
+        if !drawings.is_empty() {
+            anchor_drawings(&mut sec, drawings);
+        }
         record_hidden_axis(
             &mut sec,
             "hidden_rows",
@@ -462,11 +608,137 @@ pub fn xlsx(
     }
     Ok(doc)
 }
-fn display_number(value: f64, id: &str, epoch1904: bool) -> Option<String> {
+
+fn worksheet_anchor(anchor: N) -> Properties {
+    let mut props = Properties::new();
+    if let Some(from) = child(anchor, "from") {
+        let indices = || {
+            let row = child(from, "row")?.text()?.parse::<usize>().ok()?;
+            let col = child(from, "col")?.text()?.parse::<usize>().ok()?;
+            (row < 1048576 && col < 16384).then_some((row, col))
+        };
+        if let Some((row, col)) = indices() {
+            props.insert("address".into(), address_label(row, col));
+        }
+        for (element, key) in [("colOff", "anchor-x-pt"), ("rowOff", "anchor-y-pt")] {
+            if let Some(pt) = formatting::units(child(from, element).and_then(|n| n.text()), 12700.)
+                .filter(|v| v.abs() <= 10000.)
+            {
+                props.insert(key.into(), pt.to_string());
+            }
+        }
+    }
+    props
+}
+
+fn xlsx_drawings(
+    pkg: &mut Package,
+    path: &str,
+    drawings: &mut Vec<Block>,
+    text_budget: &mut usize,
+    mut read_chart: impl FnMut(&mut Package, N, N, &str) -> Result<Option<Block>>,
+) -> Result<()> {
+    let s = pkg.text(path)?;
+    let x = xml(&s)?;
+    let parts = part_relationships(pkg, path)?;
+    let rules = Rules::default();
+    let flow = Flow {
+        kind: "xlsx",
+        base: path,
+        rules: &rules,
+    };
+    for anchor in x
+        .root_element()
+        .children()
+        .filter(|&n| matches!(tag(n), "oneCellAnchor" | "twoCellAnchor" | "absoluteAnchor"))
+    {
+        crate::limits::check_request()?;
+        for pic in anchor
+            .descendants()
+            .filter(|n| matches!(tag(*n), "pic" | "graphicFrame"))
+        {
+            crate::limits::check_request()?;
+            if drawings.len() >= CELL_LIMIT {
+                return Err("worksheet drawing expansion limit exceeded".into());
+            }
+            if tag(pic) == "graphicFrame" {
+                if let Some(path) = child(pic, "graphic")
+                    .and_then(|n| child(n, "graphicData"))
+                    .and_then(|n| child(n, "chart"))
+                    .and_then(|n| parts.object(attr(n, "id")?, "chart"))
+                    && let Some(chart) = read_chart(pkg, anchor, pic, path)?
+                {
+                    drawings.push(chart);
+                }
+                continue;
+            }
+            let Some(blip) = child(pic, "blipFill").and_then(|n| child(n, "blip")) else {
+                continue;
+            };
+            let Some(image) = attr(blip, "embed").and_then(|id| parts.object(id, "image")) else {
+                continue;
+            };
+            let label = child(pic, "nvPicPr")
+                .and_then(|n| child(n, "cNvPr"))
+                .and_then(|n| {
+                    attr(n, "descr")
+                        .filter(|n| !n.trim().is_empty())
+                        .or_else(|| attr(n, "name"))
+                })
+                .unwrap_or("Picture");
+            *text_budget = text_budget.saturating_add(label.len() + image.len());
+            if *text_budget > PART_LIMIT {
+                return Err("worksheet drawing expansion limit exceeded".into());
+            }
+            let mut props = worksheet_anchor(anchor);
+            props.insert("role".into(), "worksheet-picture".into());
+            drawings.push(Block::Paragraph {
+                heading: 0,
+                list: None,
+                properties: props,
+                runs: vec![Run {
+                    text: label.into(),
+                    image: Some(image.into()),
+                    image_geometry: flow.image_geometry(blip),
+                    ..Run::default()
+                }],
+            });
+        }
+    }
+    Ok(())
+}
+
+fn anchor_drawings(sec: &mut Section, drawings: Vec<Block>) {
+    let mut anchored: HashMap<String, Vec<usize>> = HashMap::new();
+    let mut drawings: Vec<_> = drawings.into_iter().map(Some).collect();
+    for (i, drawing) in drawings.iter().enumerate() {
+        if let Some(Block::Paragraph { properties, .. } | Block::Chart { properties, .. }) = drawing
+            && let Some(address) = properties.get("address")
+        {
+            anchored.entry(address.clone()).or_default().push(i);
+        }
+    }
+    for block in &mut sec.blocks {
+        if let Block::Table { rows } = block {
+            for cell in rows.iter_mut().flatten() {
+                if let Some(indices) = cell
+                    .properties
+                    .get("address")
+                    .and_then(|a| anchored.remove(a))
+                {
+                    cell.blocks
+                        .extend(indices.into_iter().filter_map(|i| drawings[i].take()));
+                }
+            }
+        }
+    }
+    sec.blocks.extend(drawings.into_iter().flatten());
+}
+
+pub(crate) fn display_number(value: f64, fmt: u16, epoch1904: bool) -> Option<String> {
     if !value.is_finite() {
         return None;
     }
-    let fmt = id.parse::<u16>().ok()?;
     match fmt {
         9 => return Some(format!("{:.0}%", value * 100.)),
         10 => return Some(format!("{:.2}%", value * 100.)),

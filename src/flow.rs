@@ -307,17 +307,20 @@ impl Flow<'_> {
         }
         Ok(())
     }
-    fn image_geometry(&self, n: N) -> Option<ImageGeometry> {
+    pub(crate) fn image_geometry(&self, n: N) -> Option<ImageGeometry> {
         let mut geometry = ImageGeometry::default();
         match self.kind {
-            "docx" | "pptx" => {
+            "docx" | "pptx" | "xlsx" => {
                 let picture = n.ancestors().find(|p| tag(*p) == "pic")?;
                 let transform = child(picture, "spPr").and_then(|s| child(s, "xfrm"));
-                let frame = picture
-                    .ancestors()
-                    .find(|p| matches!(tag(*p), "inline" | "anchor"));
+                let frame = picture.ancestors().find(|p| {
+                    matches!(
+                        tag(*p),
+                        "inline" | "anchor" | "oneCellAnchor" | "absoluteAnchor"
+                    )
+                });
                 let extent = frame
-                    .and_then(|p| child(p, "extent"))
+                    .and_then(|p| child(p, "extent").or_else(|| child(p, "ext")))
                     .or_else(|| transform.and_then(|p| child(p, "ext")));
                 geometry.width = formatting::units(extent.and_then(|p| attr(p, "cx")), 12700.);
                 geometry.height = formatting::units(extent.and_then(|p| attr(p, "cy")), 12700.);
@@ -491,10 +494,11 @@ impl Flow<'_> {
         {
             formatting::word_paragraph(&mut props, p);
         }
-        if attr(n, "pageBreak") == Some("1")
-            || ppr
-                .and_then(|p| child(p, "pageBreakBefore"))
-                .is_some_and(|b| !matches!(attr(b, "val"), Some("false" | "0")))
+        if matches!(attr(n, "pageBreak"), Some("1" | "true"))
+            || self.kind != "docx"
+                && ppr
+                    .and_then(|p| child(p, "pageBreakBefore"))
+                    .is_some_and(|b| !matches!(attr(b, "val"), Some("false" | "0")))
         {
             props.insert("break-before".into(), "page".into());
         }
@@ -973,7 +977,8 @@ impl Flow<'_> {
             } else {
                 let block = self.paragraph(n)?;
                 if !matches!(self.kind, "hwpx" | "docx")
-                    || matches!(&block, Block::Paragraph { runs, .. } if has_content(runs))
+                    || matches!(&block, Block::Paragraph { runs, properties, .. }
+                        if has_content(runs) || properties.get("break-before").is_some_and(|v| v == "page"))
                 {
                     out.push(block);
                 }

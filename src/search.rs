@@ -175,6 +175,7 @@ impl<'a> Search<'a, '_> {
                 Block::Paragraph {
                     runs, properties, ..
                 } => {
+                    let address = properties.get("address").map(String::as_str).or(address);
                     if self.runs(runs, properties, path, address) {
                         return true;
                     }
@@ -198,6 +199,14 @@ impl<'a> Search<'a, '_> {
                             }
                             path.pop();
                         }
+                    }
+                }
+                Block::Chart {
+                    properties, blocks, ..
+                } => {
+                    let address = properties.get("address").map(String::as_str).or(address);
+                    if self.blocks(blocks, path, address) {
+                        return true;
                     }
                 }
             }

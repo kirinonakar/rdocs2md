@@ -7,11 +7,18 @@ use rdocs2md::{
 use serde_json::{json, to_value};
 use std::io::{Cursor, Write};
 fn package(entries: &[(&str, &str)]) -> Vec<u8> {
+    package_bytes(
+        entries
+            .iter()
+            .map(|&(path, content)| (path, content.as_bytes())),
+    )
+}
+fn package_bytes<'a>(entries: impl IntoIterator<Item = (&'a str, &'a [u8])>) -> Vec<u8> {
     let mut z = zip::ZipWriter::new(Cursor::new(Vec::new()));
     for (path, content) in entries {
-        z.start_file(*path, zip::write::SimpleFileOptions::default())
+        z.start_file(path, zip::write::SimpleFileOptions::default())
             .unwrap();
-        z.write_all(content.as_bytes()).unwrap()
+        z.write_all(content).unwrap()
     }
     z.finish().unwrap().into_inner()
 }
@@ -1499,20 +1506,289 @@ fn html_pptx_keeps_layer_order_theme_fill_and_group_positions() {
         ),
         (
             "ppt/slides/slide1.xml",
-            "<sld><cSld><spTree><grpSp><grpSpPr><xfrm><off x='952500' y='476250'/><ext cx='1905000' cy='1905000'/><chOff x='0' y='0'/><chExt cx='952500' cy='952500'/></xfrm></grpSpPr><sp><spPr><xfrm><off x='95250' y='95250'/><ext cx='476250' cy='476250'/></xfrm><prstGeom prst='ellipse'/><solidFill><schemeClr val='accent1'/></solidFill></spPr></sp><sp><spPr><xfrm><off x='190500' y='190500'/><ext cx='666750' cy='476250'/></xfrm></spPr><txBody><p><r><t>Front label</t></r></p></txBody></sp></grpSp></spTree></cSld></sld>",
+            "<sld><cSld><spTree><grpSp><grpSpPr><xfrm><off x='952500' y='476250'/><ext cx='1905000' cy='1905000'/><chOff x='0' y='0'/><chExt cx='952500' cy='952500'/></xfrm></grpSpPr><sp><spPr><xfrm><off x='95250' y='95250'/><ext cx='476250' cy='476250'/></xfrm><prstGeom prst='ellipse'/><solidFill><schemeClr val='accent1'/></solidFill></spPr></sp><sp><spPr><xfrm><off x='190500' y='190500'/><ext cx='666750' cy='476250'/></xfrm></spPr><txBody><p><r><t>Front label</t></r></p></txBody></sp></grpSp></spTree></cSld><clrMapOvr><overrideClrMapping accent1='accent2'/></clrMapOvr></sld>",
         ),
         (
             "ppt/theme/theme1.xml",
-            "<theme><themeElements><clrScheme><accent1><srgbClr val='224466'/></accent1></clrScheme></themeElements></theme>",
+            "<theme><themeElements><clrScheme><accent1><srgbClr val='334455'/></accent1></clrScheme></themeElements></theme>",
+        ),
+        (
+            "ppt/slides/_rels/slide1.xml.rels",
+            "<Relationships><Relationship Id='layout' Type='rel/slideLayout' Target='../slideLayouts/layout.xml'/></Relationships>",
+        ),
+        (
+            "ppt/slideLayouts/layout.xml",
+            "<sldLayout><cSld><spTree/></cSld></sldLayout>",
+        ),
+        (
+            "ppt/slideLayouts/_rels/layout.xml.rels",
+            "<Relationships><Relationship Id='master' Type='rel/slideMaster' Target='../slideMasters/master.xml'/></Relationships>",
+        ),
+        (
+            "ppt/slideMasters/master.xml",
+            "<sldMaster><cSld><bg><bgPr><solidFill><schemeClr val='bg1'/></solidFill></bgPr></bg><spTree/></cSld><clrMap bg1='lt2'/></sldMaster>",
+        ),
+        (
+            "ppt/slideMasters/_rels/master.xml.rels",
+            "<Relationships><Relationship Id='theme' Type='rel/theme' Target='../theme/master-theme.xml'/></Relationships>",
+        ),
+        (
+            "ppt/theme/master-theme.xml",
+            "<theme><themeElements><clrScheme><lt2><srgbClr val='CCDDEE'/></lt2><accent2><srgbClr val='224466'/></accent2></clrScheme></themeElements></theme>",
         ),
     ]);
     let doc = convert(&input, true).unwrap();
     let html = render(&doc, "html", "hybrid", &Properties::new()).unwrap();
     assert!(html.contains("viewBox=\"0 0 1000 500\""));
+    assert!(html.contains("background:#CCDDEE"));
     assert!(html.contains("matrix(2.000000 0.000000 0.000000 2.000000 120.000000 70.000000)"));
     assert!(html.find("fill=\"#224466\"").unwrap() < html.find("Front label").unwrap());
     assert_eq!(html.matches("Front label").count(), 1);
     assert!(md(&doc).contains("Front label"));
+}
+
+#[test]
+fn document_html_keeps_docx_and_hwpx_paper_across_explicit_breaks() {
+    let word = package(&[
+        (
+            "[Content_Types].xml",
+            "<Types><Override PartName='/word/document.xml' ContentType='application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml'/></Types>",
+        ),
+        (
+            "_rels/.rels",
+            "<Relationships><Relationship Id='r' Type='rel/officeDocument' Target='word/document.xml'/></Relationships>",
+        ),
+        (
+            "word/_rels/document.xml.rels",
+            "<Relationships><Relationship Id='s' Type='rel/styles' Target='styles.xml'/></Relationships>",
+        ),
+        (
+            "word/styles.xml",
+            "<styles><style styleId='NewPage'><pPr><pageBreakBefore/></pPr></style></styles>",
+        ),
+        (
+            "word/document.xml",
+            "<document><body><p><r><t>First</t><br type='page'/><t>Second</t></r></p><p><pPr><pStyle val='NewPage'/></pPr><r><t>Third</t></r></p><p><pPr><pStyle val='NewPage'/><pageBreakBefore val='off'/><sectPr><pgSz w='12240' h='15840' orient='landscape'/><pgMar top='720' left='1080'/></sectPr></pPr><r><t>Fourth</t></r></p><p><r><t>Fifth</t></r></p><sectPr><pgSz w='12000' h='20000'/></sectPr></body></document>",
+        ),
+    ]);
+    let document_html = |doc: &Document| {
+        render_with_layout(
+            doc,
+            "html",
+            "hybrid",
+            HtmlLayout::Document,
+            &Properties::new(),
+        )
+        .unwrap()
+    };
+    let html = document_html(&convert(&word, false).unwrap());
+    assert_eq!(
+        html.matches(
+            "--paper-width:792pt;--paper-height:612pt;--paper-padding:36pt 72pt 72pt 54pt"
+        )
+        .count(),
+        3
+    );
+    assert!(html.contains("--paper-width:600pt;--paper-height:1000pt;"));
+    let hwpx = package(&[
+        ("Contents/content.hpf", "<package/>"),
+        (
+            "Contents/header.xml",
+            "<head><paraPr id='2'><breakSetting pageBreakBefore='true'/><margin><prev unit='HWPUNIT' value='432'/><intent unit='HWPUNIT' value='500'/></margin><lineSpacing type='PERCENT' value='150'/></paraPr></head>",
+        ),
+        (
+            "Contents/section0.xml",
+            "<sec><p><run><secPr><pagePr width='60000' height='80000'><margin left='4200' top='5500' right='3600' bottom='3800'/></pagePr></secPr><t>One</t></run></p><p paraPrIDRef='2'><run><t>Two</t></run></p></sec>",
+        ),
+    ]);
+    let doc = convert_range(&hwpx, false, Some("2")).unwrap();
+    assert_eq!(doc.sections[0].index, Some(2));
+    let html = document_html(&doc);
+    assert!(
+        html.contains(
+            "--paper-width:600pt;--paper-height:800pt;--paper-padding:55pt 36pt 38pt 42pt"
+        )
+    );
+    assert!(html.contains("margin-top:4.32pt;text-indent:5pt;line-height:150%;"));
+    assert!(html.contains(">Two<") && !html.contains(">One<"));
+}
+
+#[test]
+fn pptx_charts_keep_sparse_values_and_render_at_their_slide_coordinates() {
+    let input = package(&[
+        (
+            "[Content_Types].xml",
+            "<Types><Override PartName='/ppt/presentation.xml' ContentType='application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml'/></Types>",
+        ),
+        (
+            "_rels/.rels",
+            "<Relationships><Relationship Id='r' Type='rel/officeDocument' Target='ppt/presentation.xml'/></Relationships>",
+        ),
+        (
+            "ppt/presentation.xml",
+            "<presentation xmlns:r='urn:relationships'><sldIdLst><sldId r:id='a'/></sldIdLst><sldSz cx='9525000' cy='4762500'/></presentation>",
+        ),
+        (
+            "ppt/_rels/presentation.xml.rels",
+            "<Relationships><Relationship Id='a' Type='rel/slide' Target='slides/slide1.xml'/></Relationships>",
+        ),
+        (
+            "ppt/slides/slide1.xml",
+            "<sld><cSld><spTree><graphicFrame><xfrm><off x='1905000' y='952500'/><ext cx='3810000' cy='1905000'/></xfrm><graphic><graphicData><chart id='data'/></graphicData></graphic></graphicFrame></spTree></cSld></sld>",
+        ),
+        (
+            "ppt/slides/_rels/slide1.xml.rels",
+            "<Relationships><Relationship Id='data' Type='rel/chart' Target='../charts/chart1.xml'/><Relationship Id='n' Type='rel/notesSlide' Target='../notesSlides/notesSlide1.xml'/></Relationships>",
+        ),
+        (
+            "ppt/charts/chart1.xml",
+            "<chartSpace><chart><title><tx><rich><p><r><t>Revenue &amp; costs</t></r></p></rich></tx></title><plotArea><barChart><barDir val='col'/><grouping val='clustered'/><ser><tx><v>Revenue</v></tx><cat><strRef><strCache><pt idx='0'><v>Jan</v></pt><pt idx='1'><v>Feb</v></pt><pt idx='2'><v>Mar</v></pt></strCache></strRef></cat><val><numLit><pt idx='0'><v>-2.5</v></pt><pt idx='2'><v>7</v></pt></numLit></val></ser></barChart></plotArea></chart></chartSpace>",
+        ),
+        (
+            "ppt/notesSlides/notesSlide1.xml",
+            "<notes><sp><nvSpPr><nvPr><ph type='body'/></nvPr></nvSpPr><txBody><p><r><rPr><hlinkClick id='data'/></rPr><t>Source notes</t></r></p></txBody></sp></notes>",
+        ),
+        (
+            "ppt/notesSlides/_rels/notesSlide1.xml.rels",
+            "<Relationships><Relationship Id='data' Type='rel/hyperlink' Target='https://example.org/source' TargetMode='External'/></Relationships>",
+        ),
+    ]);
+    let doc = convert(&input, false).unwrap();
+    let markdown = md(&doc);
+    for row in [
+        "| Revenue | Jan | -2.5 |",
+        "| Revenue | Feb |  |",
+        "| Revenue | Mar | 7 |",
+    ] {
+        assert!(markdown.contains(row), "{markdown}");
+    }
+    assert!(markdown.contains("[Source notes](<https://example.org/source>)"));
+    let doc = convert(&input, true).unwrap();
+    let html = render(&doc, "html", "hybrid", &Properties::new()).unwrap();
+    assert!(html.contains("matrix(1.000000 0.000000 0.000000 1.000000 200.000000 100.000000)"));
+    assert!(html.contains("class=\"source-chart\" role=\"img\" width=\"400\" height=\"200\""));
+    assert!(html.contains("<title>Revenue &amp; costs</title>"));
+    assert_eq!(html.matches("Source notes").count(), 1);
+}
+
+#[test]
+fn xlsx_drawings_keep_their_cell_offsets_and_theme_colors() {
+    let input = package_bytes([
+        ("[Content_Types].xml", b"<Types><Override PartName='/xl/workbook.xml' ContentType='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml'/></Types>".as_slice()),
+        ("_rels/.rels", b"<Relationships><Relationship Id='a' Type='rel/officeDocument' Target='xl/workbook.xml'/></Relationships>"),
+        ("xl/workbook.xml", b"<workbook><sheets><sheet name='Sheet' id='s'/></sheets></workbook>"),
+        ("xl/_rels/workbook.xml.rels", b"<Relationships><Relationship Id='s' Type='rel/worksheet' Target='worksheets/sheet.xml'/><Relationship Id='f' Type='rel/styles' Target='styles.xml'/><Relationship Id='t' Type='rel/theme' Target='theme/brand.xml'/></Relationships>"),
+        ("xl/worksheets/sheet.xml", b"<worksheet><sheetData><row r='1'><c r='A1' s='0' t='inlineStr'><is><t>Content</t></is></c></row></sheetData><drawing id='d'/></worksheet>"),
+        ("xl/styles.xml", b"<styleSheet><fonts><font><color indexed='2'/></font></fonts><fills><fill><patternFill patternType='solid'><fgColor theme='4' tint='0.5'/></patternFill></fill></fills><cellXfs><xf fontId='0' fillId='0'/></cellXfs></styleSheet>"),
+        ("xl/theme/brand.xml", b"<theme><themeElements><clrScheme><accent1><srgbClr val='204060'/></accent1></clrScheme></themeElements></theme>"),
+        ("xl/worksheets/_rels/sheet.xml.rels", b"<Relationships><Relationship Id='d' Type='rel/drawing' Target='../drawings/objects.xml'/></Relationships>"),
+        ("xl/drawings/objects.xml", b"<wsDr><oneCellAnchor><from><col>0</col><colOff>25400</colOff><row>0</row><rowOff>38100</rowOff></from><ext cx='914400' cy='457200'/><pic><nvPicPr><cNvPr descr='Product photo'/></nvPicPr><blipFill><blip embed='p'/></blipFill></pic><pic><nvPicPr><cNvPr descr='External image'/></nvPicPr><blipFill><blip embed='external'/></blipFill></pic></oneCellAnchor></wsDr>"),
+        ("xl/drawings/_rels/objects.xml.rels", b"<Relationships><Relationship Id='p' Type='rel/image' Target='../media/item.gif'/><Relationship Id='external' Type='rel/image' Target='xl/media/item.gif' TargetMode='External'/></Relationships>"),
+        ("xl/media/item.gif", b"GIF89a\x01\0\x01\0\x80\0\0\0\0\0\xff\xff\xff!\xf9\x04\x01\0\0\0\0,\0\0\0\0\x01\0\x01\0\0\x02\x02D\x01\0;"),
+    ]);
+    let doc = convert(&input, true).unwrap();
+    assert_eq!(doc.assets.len(), 1);
+    let html = render(&doc, "html", "hybrid", &Properties::new()).unwrap();
+    for value in [
+        "background-color:#70A0CF",
+        "color:#FF0000",
+        "left:2pt;top:3pt",
+        "data-anchor=\"A1\"",
+        "width:72.0000pt",
+        "alt=\"Product photo\"",
+        "data:image/gif;base64,",
+    ] {
+        assert!(html.contains(value), "{value} missing from {html}");
+    }
+    assert!(html.contains("<td class=\"worksheet-anchor\"") && !html.contains("External image"));
+    assert_eq!(
+        render(&doc, "csv", "hybrid", &Properties::new()).unwrap(),
+        "Content\n"
+    );
+    let search = to_value(Query::new("Product photo", false, 5).unwrap().find(&doc)).unwrap();
+    assert_eq!(search["matches"][0]["address"], "A1");
+}
+
+#[test]
+fn xlsx_chart_resolves_uncached_cross_sheet_ranges_and_keeps_csv_cells() {
+    let input = package(&[
+        (
+            "[Content_Types].xml",
+            "<Types><Override PartName='/xl/workbook.xml' ContentType='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml'/></Types>",
+        ),
+        (
+            "_rels/.rels",
+            "<Relationships><Relationship Id='a' Type='rel/officeDocument' Target='xl/workbook.xml'/></Relationships>",
+        ),
+        (
+            "xl/workbook.xml",
+            "<workbook><sheets><sheet name='Dashboard' id='s'/><sheet name=\"Input's\" id='t'/></sheets></workbook>",
+        ),
+        (
+            "xl/_rels/workbook.xml.rels",
+            "<Relationships><Relationship Id='s' Type='rel/worksheet' Target='worksheets/dashboard.xml'/><Relationship Id='t' Type='rel/worksheet' Target='worksheets/input.xml'/></Relationships>",
+        ),
+        (
+            "xl/worksheets/dashboard.xml",
+            "<worksheet><sheetFormatPr defaultRowHeight='18'/><cols><col min='1' max='1' width='12'/></cols><sheetData><row r='1' ht='30'><c r='A1' t='inlineStr'><is><t>Report grid</t></is></c></row></sheetData><drawing id='d'/></worksheet>",
+        ),
+        (
+            "xl/worksheets/input.xml",
+            "<worksheet><sheetData><row r='1'><c r='A1' t='inlineStr'><is><t>Net sales</t></is></c><c r='C1' t='inlineStr'><is><t>Quarterly sales</t></is></c></row><row r='2'><c r='A2' t='inlineStr'><is><t>January</t></is></c><c r='B2'><v>10</v></c></row><row r='3'><c r='A3' t='inlineStr'><is><t>February</t></is></c><c r='B3'><f>5+1</f></c></row><row r='4'><c r='A4' t='inlineStr'><is><t>March</t></is></c><c r='B4'><f>2*3</f><v>6</v></c></row></sheetData></worksheet>",
+        ),
+        (
+            "xl/worksheets/_rels/dashboard.xml.rels",
+            "<Relationships><Relationship Id='d' Type='rel/drawing' Target='../drawings/report.xml'/></Relationships>",
+        ),
+        (
+            "xl/drawings/report.xml",
+            "<wsDr><twoCellAnchor><from><col>0</col><colOff>12700</colOff><row>0</row><rowOff>25400</rowOff></from><to><col>4</col><row>5</row></to><graphicFrame><graphic><graphicData><chart id='chart1'/></graphicData></graphic></graphicFrame></twoCellAnchor><absoluteAnchor><graphicFrame><graphic><graphicData><chart id='chart2'/></graphicData></graphic></graphicFrame></absoluteAnchor></wsDr>",
+        ),
+        (
+            "xl/drawings/_rels/report.xml.rels",
+            "<Relationships><Relationship Id='chart1' Type='rel/chart' Target='../charts/sales.xml'/><Relationship Id='chart2' Type='rel/chart' Target='../charts/stacked.xml'/></Relationships>",
+        ),
+        (
+            "xl/charts/sales.xml",
+            "<chartSpace><chart><title><tx><strRef><f>'Input''s'!$C$1</f></strRef></tx></title><plotArea><barChart><barDir val='col'/><grouping val='clustered'/><ser><tx><strRef><f>'Input''s'!$A$1</f></strRef></tx><cat><strRef><f>'Input''s'!$A$2:$A$4</f></strRef></cat><val><numRef><f>'Input''s'!$B$2:$B$4</f></numRef></val></ser></barChart></plotArea></chart></chartSpace>",
+        ),
+        (
+            "xl/charts/stacked.xml",
+            "<chartSpace><chart><title><tx><rich><p><r><t>Stacked cache</t></r></p></rich></tx></title><plotArea><barChart><grouping val='stacked'/><ser><tx><v>Market</v></tx><cat><strLit><pt idx='0'><v>Local</v></pt></strLit></cat><val><numLit><pt idx='0'><v>3</v></pt></numLit></val></ser></barChart></plotArea></chart></chartSpace>",
+        ),
+    ]);
+    let doc = convert_range(&input, true, Some("1")).unwrap();
+    assert!(doc.warnings.is_empty(), "{:?}", doc.warnings);
+    assert_eq!(doc.sections.len(), 1);
+    let html = render(&doc, "html", "hybrid", &Properties::new()).unwrap();
+    for text in [
+        "class=\"worksheet-chart placed-chart\" data-anchor=\"A1\" style=\"left:1pt;top:2pt\"",
+        "width=\"206pt\" height=\"100pt\"",
+        "<title>Quarterly sales</title>",
+        "<details><summary>Chart data</summary>",
+        "<title>Stacked cache</title>",
+    ] {
+        assert!(html.contains(text), "{text} missing");
+    }
+    let markdown = md(&doc);
+    for value in [
+        "| Net sales | January | 10 |",
+        "| Net sales | February |  |",
+        "| Net sales | March | 6 |",
+        "| Market | Local | 3 |",
+    ] {
+        assert!(markdown.contains(value), "{value} missing from {markdown}");
+    }
+    assert_eq!(
+        render(&doc, "csv", "hybrid", &Properties::new()).unwrap(),
+        "Report grid\n"
+    );
+    let found = to_value(Query::new("Quarterly sales", false, 5).unwrap().find(&doc)).unwrap();
+    assert_eq!(found["matches"][0]["address"], "A1");
+    assert_eq!(
+        to_value(&doc).unwrap()["sections"][0]["blocks"][0]["rows"][0][0]["blocks"][0]["type"],
+        "chart"
+    );
 }
 
 #[test]

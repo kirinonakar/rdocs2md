@@ -262,6 +262,13 @@ pub fn word_cell(props: &mut Properties, node: N) {
 }
 
 pub fn word_paragraph(props: &mut Properties, node: N) {
+    if let Some(page) = child(node, "pageBreakBefore") {
+        if matches!(attr(page, "val"), Some("0" | "false" | "off")) {
+            props.remove("break-before");
+        } else {
+            props.insert("break-before".into(), "page".into());
+        }
+    }
     if let Some(v) = child(node, "jc").and_then(|n| attr(n, "val")) {
         props.insert("align".into(), v.into());
     }

@@ -663,15 +663,25 @@ fn pptx_slide(
             pptx_shape(out, shape, w, h)?;
         }
         let content = &blocks[frame.blocks.clone()];
-        if !content.is_empty() && w > 0. && h > 0. {
+        if let Some(graphic) = frame.graphic.as_ref().filter(|_| w > 0. && h > 0.) {
+            chart_svg(out, graphic, &w.to_string(), &h.to_string())?;
+        } else if !content.is_empty() && w > 0. && h > 0. {
             let SlideText {
-                size,
+                mut size,
                 padding: [l, t, r, b],
                 vertical,
             } = frame.text;
+            let extra_class = if matches!(content.first(), Some(Block::Paragraph { properties, .. })
+                if properties.get("role").is_some_and(|v| v == "chart-title"))
+            {
+                size = size.min(14.);
+                " source-chart-data"
+            } else {
+                ""
+            };
             writeln!(
                 out,
-                "<foreignObject width=\"{w}\" height=\"{h}\" overflow=\"visible\"><div xmlns=\"http://www.w3.org/1999/xhtml\" class=\"source-frame\" style=\"font-size:{size}px;padding:{t}px {r}px {b}px {l}px;justify-content:{vertical}\">"
+                "<foreignObject width=\"{w}\" height=\"{h}\" overflow=\"visible\"><div xmlns=\"http://www.w3.org/1999/xhtml\" class=\"source-frame{extra_class}\" style=\"font-size:{size}px;padding:{t}px {r}px {b}px {l}px;justify-content:{vertical}\">"
             )?;
             for block in content {
                 match block {
@@ -697,6 +707,7 @@ fn pptx_slide(
                         )?;
                     }
                     Block::Table { rows } => html_table(out, rows, links, TableStyle::Html)?,
+                    Block::Chart { .. } => worksheet_chart(out, block, links, false)?,
                 }
             }
             out.push_str("</div></foreignObject>\n");
@@ -1045,7 +1056,7 @@ fn markdown_cell(out: &mut String, cell: &Cell, links: &Properties) {
         std::iter::once(cell.runs.as_slice()).chain(cell.blocks.iter().filter_map(|block| {
             match block {
                 Block::Paragraph { runs, .. } => Some(runs.as_slice()),
-                Block::Table { .. } => None,
+                Block::Table { .. } | Block::Chart { .. } => None,
             }
         }));
     let start = out.len();
@@ -1085,6 +1096,163 @@ fn table_inline(out: &mut String, text: &str) {
             out.push_str(fragment);
         }
     }
+}
+
+fn is_worksheet_picture(properties: &Properties) -> bool {
+    properties
+        .get("role")
+        .is_some_and(|v| v == "worksheet-picture")
+}
+
+fn worksheet_picture(
+    out: &mut String,
+    properties: &Properties,
+    content: &str,
+    positioned: bool,
+) -> Result<()> {
+    if positioned {
+        let offset = |key| {
+            properties
+                .get(key)
+                .and_then(|n| n.parse::<f64>().ok())
+                .filter(|n| n.abs() <= 10000.)
+                .unwrap_or_default()
+        };
+        write!(
+            out,
+            "<figure class=\"worksheet-picture placed-picture\" style=\"left:{}pt;top:{}pt\"",
+            offset("anchor-x-pt"),
+            offset("anchor-y-pt")
+        )?;
+    } else {
+        out.push_str("<figure class=\"worksheet-picture\"");
+    }
+    if let Some(address) = properties.get("address") {
+        write!(out, " data-anchor=\"{}\"", escape(address))?;
+    }
+    writeln!(out, ">{content}</figure>")?;
+    Ok(())
+}
+
+fn chart_svg(out: &mut String, graphic: &str, width: &str, height: &str) -> Result<()> {
+    writeln!(
+        out,
+        "<svg class=\"source-chart\" role=\"img\" width=\"{width}\" height=\"{height}\" viewBox=\"0 0 640 360\">{graphic}</svg>"
+    )?;
+    Ok(())
+}
+
+fn worksheet_chart(
+    out: &mut String,
+    block: &Block,
+    links: &Properties,
+    placed: bool,
+) -> Result<()> {
+    let Block::Chart {
+        properties,
+        blocks,
+        graphic,
+    } = block
+    else {
+        return Ok(());
+    };
+    let read_pt = |key, fallback, limits: std::ops::RangeInclusive<f64>| {
+        properties
+            .get(key)
+            .and_then(|s| s.parse::<f64>().ok())
+            .filter(|n| limits.contains(n))
+            .unwrap_or(fallback)
+    };
+    write!(
+        out,
+        "<figure class=\"worksheet-chart{}\"",
+        if placed { " placed-chart" } else { "" }
+    )?;
+    if let Some(address) = properties.get("address") {
+        write!(out, " data-anchor=\"{}\"", escape(address))?;
+    }
+    if placed {
+        let x = read_pt("anchor-x-pt", 0., -10000. ..=10000.);
+        let y = read_pt("anchor-y-pt", 0., -10000. ..=10000.);
+        write!(out, " style=\"left:{x}pt;top:{y}pt\"")?;
+    }
+    out.push_str(">\n");
+    if let Some(graphic) = graphic {
+        let w = read_pt("width-pt", 480., 1. ..=10000.);
+        let h = read_pt("height-pt", 270., 1. ..=10000.);
+        chart_svg(out, &graphic.0, &format!("{w}pt"), &format!("{h}pt"))?;
+    }
+    let has_data = blocks.iter().any(|b| matches!(b, Block::Table { .. }));
+    if has_data && graphic.is_some() {
+        out.push_str("<details><summary>Chart data</summary>\n");
+    }
+    for item in blocks {
+        match item {
+            Block::Paragraph { runs: items, .. } if graphic.is_none() => {
+                writeln!(
+                    out,
+                    "<figcaption>{}</figcaption>",
+                    runs(items, None, links, true)
+                )?;
+            }
+            Block::Table { rows } => html_table(out, rows, links, TableStyle::Html)?,
+            _ => {}
+        }
+    }
+    if has_data && graphic.is_some() {
+        out.push_str("</details>\n");
+    }
+    out.push_str("</figure>\n");
+    Ok(())
+}
+
+fn markdown_table(
+    out: &mut String,
+    rows: &[Vec<Cell>],
+    links: &Properties,
+    width: usize,
+) -> Result<()> {
+    for (n, row) in rows.iter().enumerate() {
+        out.push('|');
+        for j in 0..width {
+            out.push(' ');
+            if let Some(cell) = row.get(j) {
+                markdown_cell(out, cell, links);
+            }
+            out.push_str(" |");
+        }
+        out.push('\n');
+        if n == 0 {
+            writeln!(out, "|{}", " --- |".repeat(width))?;
+        }
+    }
+    out.push('\n');
+    Ok(())
+}
+
+fn markdown_chart(out: &mut String, blocks: &[Block], links: &Properties) -> Result<()> {
+    if !out.is_empty() && !out.ends_with("\n\n") {
+        out.push('\n');
+    }
+    for block in blocks {
+        match block {
+            Block::Paragraph { runs: items, .. } => {
+                writeln!(
+                    out,
+                    "{}\n",
+                    runs(items, Some(MarkdownContext::Block), links, false)
+                )?;
+            }
+            Block::Table { rows } => markdown_table(
+                out,
+                rows,
+                links,
+                rows.iter().map(Vec::len).max().unwrap_or(0),
+            )?,
+            Block::Chart { .. } => {}
+        }
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1164,6 +1332,12 @@ fn html_table(
                 "td"
             };
             write!(out, "<{tag}")?;
+            if styled && c.blocks.iter().any(|block| {
+                matches!(block, Block::Paragraph { properties, .. } if is_worksheet_picture(properties))
+                    || matches!(block, Block::Chart { graphic: Some(_), .. })
+            }) {
+                out.push_str(" class=\"worksheet-anchor\"");
+            }
             if let Some(n) = c.colspan {
                 write!(out, " colspan=\"{n}\"")?
             }
@@ -1177,6 +1351,23 @@ fn html_table(
             out.push_str(&runs(&c.runs, None, links, styled));
             for b in &c.blocks {
                 match b {
+                    Block::Paragraph {
+                        runs: items,
+                        properties,
+                        ..
+                    } if styled && is_worksheet_picture(properties) => {
+                        let positioned =
+                            items.iter().filter_map(|r| r.image.as_ref()).any(|source| {
+                                links.contains_key(source)
+                                    || links.contains_key(&output::inline_key(source))
+                            });
+                        worksheet_picture(
+                            out,
+                            properties,
+                            &runs(items, None, links, true),
+                            positioned,
+                        )?;
+                    }
                     Block::Paragraph {
                         heading,
                         runs: items,
@@ -1200,6 +1391,10 @@ fn html_table(
                         writeln!(out, "<p>{}</p>", runs(items, None, links, false))?
                     }
                     Block::Table { rows } => html_table(out, rows, links, style)?,
+                    Block::Chart {
+                        graphic: Some(_), ..
+                    } if styled => worksheet_chart(out, b, links, true)?,
+                    Block::Chart { .. } => {}
                 }
             }
             write!(out, "</{tag}>")?;
@@ -1227,9 +1422,15 @@ fn csv_cell(cell: &Cell) -> String {
         text.push_str(&run.text);
     }
     for block in &cell.blocks {
-        let Block::Paragraph { runs, .. } = block else {
+        let Block::Paragraph {
+            runs, properties, ..
+        } = block
+        else {
             continue;
         };
+        if is_worksheet_picture(properties) {
+            continue;
+        }
         if !text.is_empty() {
             text.push('\n');
         }
@@ -1414,6 +1615,10 @@ body:has(> .rdocs-document) { margin: 0; background: #f4f6f8; }
     box-shadow: 0 18px 44px rgba(15, 23, 42, .12);
 }
 .rdocs-document .document-page > p { margin: 0 0 .72em; }
+.rdocs-document .document-page:has(> .word-page-part) { display: flex; flex-direction: column; }
+.rdocs-document .word-page-header { margin-top: calc(-1 * var(--word-part-gap)); min-height: max(0pt, var(--word-part-gap)); }
+.rdocs-document .word-page-footer { margin-top: auto; margin-bottom: calc(-1 * var(--word-part-gap)); }
+.rdocs-document .word-page-part > p { margin: 0; }
 .rdocs-document[data-format="hwp"] .document-page > p { margin: 0; }
 .rdocs-document article table.hwp-table { box-sizing: border-box; max-width: 100%; }
 .rdocs-document article .hwp-table > tbody > tr > :is(td, th) { word-break: keep-all; overflow-wrap: anywhere; }
@@ -1434,6 +1639,48 @@ body:has(> .rdocs-document) { margin: 0; background: #f4f6f8; }
 }
 @page { size: A4; margin: 0; }
 "#;
+
+fn word_page_part(
+    out: &mut String,
+    blocks: &[Block],
+    tag: &str,
+    variant: &str,
+    gap: f64,
+    links: &Properties,
+) -> Result<()> {
+    if blocks.is_empty() {
+        return Ok(());
+    }
+    writeln!(
+        out,
+        "<{tag} class=\"word-page-part word-page-{tag}\" data-variant=\"{variant}\" style=\"--word-part-gap:{gap:.2}pt\">"
+    )?;
+    for block in blocks {
+        crate::limits::check_request()?;
+        match block {
+            Block::Paragraph {
+                runs: items,
+                properties,
+                ..
+            } => {
+                let css = paragraph_css(properties, true, Some(0.))?;
+                writeln!(
+                    out,
+                    "<p{} style=\"{css}\">{}</p>",
+                    direction(properties),
+                    runs(items, None, links, true)
+                )?;
+            }
+            Block::Table { rows } => html_table(out, rows, links, TableStyle::Html)?,
+            Block::Chart { .. } => worksheet_chart(out, block, links, false)?,
+        }
+        if out.len() > EXPANSION_LIMIT {
+            return Err("rendered document exceeds output limit".into());
+        }
+    }
+    writeln!(out, "</{tag}>")?;
+    Ok(())
+}
 
 struct DocumentPages {
     enabled: bool,
@@ -1561,12 +1808,20 @@ pub fn render_with_layout(
             "article .hwp-table > tbody > tr > td { word-break: keep-all; overflow-wrap: break-word; }\n",
             "article .hwp-table > tbody > tr > td > p { margin-block: 0; }\n",
             "article img { max-width: 100%; }\n",
+            "article .worksheet-anchor { position: relative; }\n",
+            "article .placed-picture { position: absolute; margin: 0; z-index: 1; }\n",
+            "article .placed-picture :is(img, .source-crop) { max-width: none; }\n",
+            "article .worksheet-chart { margin: 0.5em 0; }\n",
+            "article .placed-chart { position: absolute; margin: 0; z-index: 1; }\n",
+            "article .worksheet-chart .source-chart { display: block; }\n",
+            "article .worksheet-chart details { padding: 0.3em 0.5em; background: white; }\n",
             "article .source-crop { position: relative; display: inline-block; max-width: 100%; overflow: hidden; vertical-align: middle; }\n",
             "article .source-crop > img { position: absolute; max-width: none; }\n",
             "article .source-page { display: block; max-width: 100%; height: auto; background: white; margin-block: 0 1em; break-inside: avoid; }\n",
             "article .source-line { font-family: Batang, 'Malgun Gothic', serif; line-height: 1; white-space: pre; }\n",
             "article .source-frame { box-sizing: border-box; display: flex; flex-direction: column; height: 100%; line-height: 1.13; }\n",
             "article .source-frame > :is(p, h2, table) { font: inherit; margin: 0; }\n",
+            "article .source-chart-data { overflow: auto; }\n",
             "article .source-frame > p > :is(img, .source-crop) { vertical-align: top; }\n",
         ));
         if doc.format == "hwp" && doc.sections.iter().any(|s| s.source == "document") {
@@ -1637,6 +1892,13 @@ pub fn render_with_layout(
             None
         };
         let paper = s.document_paper.as_ref();
+        let word_parts = s.word_page_parts.as_ref().filter(|_| html);
+        let word_gap = |footer: bool, offsets: [u32; 2]| {
+            let padding = paper.map_or(20. * 72. / 25.4, |p| {
+                f64::from(p.padding[if footer { 2 } else { 0 }]) / 100.
+            });
+            padding - f64::from(offsets[usize::from(footer)]) / 100.
+        };
         let hwp5 = s.hwp5_layout.as_ref().filter(|_| document_pages.enabled);
         if !document_pages.enabled && i > 0 && !out.is_empty() {
             page_divider(&mut out, html);
@@ -1690,11 +1952,25 @@ pub fn render_with_layout(
                 pptx_slide(out, slide, &s.blocks, links)
             })?;
         }
-        let mut placed_frames = slide
+        if let Some(parts) = word_parts {
+            document_pages.start(&mut out, paper)?;
+            word_page_part(
+                &mut out,
+                &s.blocks[..parts.header],
+                "header",
+                parts.variant,
+                word_gap(false, parts.offsets),
+                links,
+            )?;
+        }
+        let mut placed_frames: Vec<_> = slide
             .into_iter()
             .flat_map(|slide| &slide.frames)
             .map(|frame| &frame.blocks)
-            .peekable();
+            .filter(|range| !range.is_empty())
+            .collect();
+        placed_frames.sort_unstable_by_key(|range| (range.start, range.end));
+        let mut placed_frames = placed_frames.into_iter().peekable();
         let left = s
             .blocks
             .iter()
@@ -1732,6 +2008,11 @@ pub fn render_with_layout(
             .peekable();
         for (index, block) in s.blocks.iter().enumerate() {
             crate::limits::check_request()?;
+            if word_parts
+                .is_some_and(|parts| index < parts.header || index >= s.blocks.len() - parts.footer)
+            {
+                continue;
+            }
             let page_break = block.is_page_break();
             if page_break || hwp5.is_some_and(|layout| layout.page_starts.contains(&index)) {
                 html_lists.finish(&mut out)?;
@@ -1895,6 +2176,8 @@ pub fn render_with_layout(
                                 write!(out, "<a id=\"{}\"></a>", escape(anchor))?;
                             }
                             out.push_str(&val);
+                        } else if html && is_worksheet_picture(properties) {
+                            worksheet_picture(&mut out, properties, &val, false)?;
                         } else {
                             writeln!(out, "<{elem}{dir} style=\"{attrs}\">{val}</{elem}>\n")?
                         }
@@ -2017,21 +2300,26 @@ pub fn render_with_layout(
                         // add one after the outermost table.
                         out.push('\n');
                     } else {
-                        for (n, row) in rows.iter().enumerate() {
-                            out.push('|');
-                            for j in 0..width {
-                                out.push(' ');
-                                if let Some(cell) = row.get(j) {
-                                    markdown_cell(&mut out, cell, links);
-                                }
-                                out.push_str(" |");
-                            }
-                            out.push('\n');
-                            if n == 0 {
-                                writeln!(out, "|{}", " --- |".repeat(width))?
+                        markdown_table(&mut out, rows, links, width)?;
+                    }
+                    for drawing in rows.iter().flatten().flat_map(|c| &c.blocks) {
+                        if let Block::Chart {
+                            blocks, graphic, ..
+                        } = drawing
+                        {
+                            if html && graphic.is_none() {
+                                worksheet_chart(&mut out, drawing, links, false)?;
+                            } else if !html {
+                                markdown_chart(&mut out, blocks, links)?;
                             }
                         }
-                        out.push('\n')
+                    }
+                }
+                Block::Chart { blocks, .. } => {
+                    if html {
+                        worksheet_chart(&mut out, block, links, false)?;
+                    } else {
+                        markdown_chart(&mut out, blocks, links)?;
                     }
                 }
             }
@@ -2041,6 +2329,16 @@ pub fn render_with_layout(
         }
         html_lists.finish(&mut out)?;
         markdown_blank_lines(&mut out, blank_lines);
+        if let Some(parts) = word_parts {
+            word_page_part(
+                &mut out,
+                &s.blocks[s.blocks.len() - parts.footer..],
+                "footer",
+                parts.variant,
+                word_gap(true, parts.offsets),
+                links,
+            )?;
+        }
         for (paper, page) in pages {
             document_pages.canvas(&mut out, paper.map(|n| f64::from(n) / 25.), true, |out| {
                 hwp3_page(out, paper, page, links)

@@ -49,6 +49,7 @@ fn annotate_blocks(blocks: &mut [Block], check_size: bool, detected: &mut [bool;
                     annotate_blocks(&mut cell.blocks, check_size, detected);
                 }
             }
+            Block::Chart { blocks, .. } => annotate_blocks(blocks, check_size, detected),
         }
     }
 }
@@ -94,6 +95,7 @@ pub fn flag_text(blocks: &mut [Block], flag: VisibilityFlag) {
                     flag_text(&mut cell.blocks, flag);
                 }
             }
+            Block::Chart { blocks, .. } => flag_text(blocks, flag),
         }
     }
 }

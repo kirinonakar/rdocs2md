@@ -233,6 +233,7 @@ fn link_chapters(doc: &mut Document) {
                         rewrite(&mut c.runs, &s.source, &targets, &mut used)
                     }
                 }
+                Block::Chart { .. } => {}
             }
         }
     }

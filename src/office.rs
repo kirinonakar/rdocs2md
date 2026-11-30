@@ -7,11 +7,34 @@ use crate::{
     visibility::flag_text,
 };
 use std::collections::{HashMap, HashSet};
-mod slides;
+pub(crate) mod charts;
+pub(crate) mod slides;
+
+#[derive(Default)]
+pub(crate) struct PartRelationships {
+    pub ids: HashMap<String, String>,
+    pub types: HashMap<String, String>,
+    objects: HashMap<String, &'static str>,
+}
+
+impl PartRelationships {
+    pub fn object(&self, id: &str, kind: &str) -> Option<&str> {
+        self.ids
+            .get(id)
+            .map(String::as_str)
+            .filter(|_| self.objects.get(id).copied() == Some(kind))
+    }
+}
+
 pub fn relationships(
     pkg: &mut Package,
     part: &str,
 ) -> Result<(HashMap<String, String>, HashMap<String, String>)> {
+    let rels = part_relationships(pkg, part)?;
+    Ok((rels.ids, rels.types))
+}
+
+pub(crate) fn part_relationships(pkg: &mut Package, part: &str) -> Result<PartRelationships> {
     let (dir, file) = part.rsplit_once('/').unwrap_or(("", part));
     let rp = format!(
         "{}_rels/{file}.rels",
@@ -21,8 +44,7 @@ pub fn relationships(
             format!("{dir}/")
         }
     );
-    let mut ids = HashMap::new();
-    let mut types = HashMap::new();
+    let mut result = PartRelationships::default();
     if pkg.has(&rp) {
         let s = pkg.text(&rp)?;
         let x = xml(&s)?;
@@ -36,14 +58,25 @@ pub fn relationships(
                 } else {
                     resolve(part, raw)?
                 };
+                result.objects.remove(id);
                 if !external {
-                    types.insert(t.rsplit('/').next().unwrap_or(t).into(), path.clone());
+                    let kind = t.rsplit('/').next().unwrap_or(t);
+                    result.types.insert(kind.into(), path.clone());
+                    let object = match kind {
+                        "drawing" => Some("drawing"),
+                        "image" => Some("image"),
+                        "chart" => Some("chart"),
+                        _ => None,
+                    };
+                    if let Some(object) = object {
+                        result.objects.insert(id.into(), object);
+                    }
                 }
-                ids.insert(id.into(), path);
+                result.ids.insert(id.into(), path);
             }
         }
     }
-    Ok((ids, types))
+    Ok(result)
 }
 fn styles(pkg: &mut Package, path: &str, rules: &mut Rules, odf: bool) -> Result<()> {
     if !pkg.has(path) {
@@ -200,6 +233,26 @@ fn word_number_level(node: N) -> Option<(usize, Option<bool>)> {
     let kind = attr(child(node, "numFmt")?, "val")?;
     Some((level, (kind != "none").then_some(kind != "bullet")))
 }
+fn word_paper(settings: N) -> Option<DocumentPaper> {
+    let size = child(settings, "pgSz")?;
+    let twips = |node, name| attr(node, name)?.parse::<i32>().ok();
+    let mut w = u32::try_from(twips(size, "w")?).ok()?;
+    let mut h = u32::try_from(twips(size, "h")?).ok()?;
+    if matches!(attr(size, "orient"), Some("landscape")) && w < h
+        || matches!(attr(size, "orient"), Some("portrait")) && w > h
+    {
+        std::mem::swap(&mut w, &mut h);
+    }
+    let margins = child(settings, "pgMar");
+    let padding = ["top", "right", "bottom", "left"].map(|side| {
+        margins
+            .and_then(|m| twips(m, side))
+            .unwrap_or(1440)
+            .unsigned_abs()
+            .saturating_mul(5)
+    });
+    DocumentPaper::new([w.saturating_mul(5), h.saturating_mul(5)], padding)
+}
 
 fn ooxml(
     pkg: &mut Package,
@@ -271,6 +324,7 @@ fn ooxml(
                     child(n, "pPr").and_then(|p| child(p, "sectPr"))
                 };
                 if let Some(settings) = sect {
+                    sec.document_paper = word_paper(settings);
                     let mut headers = Vec::new();
                     for reference in settings
                         .children()
@@ -432,8 +486,10 @@ fn ooxml(
                 slides::Palette::new()
             };
             let mut layouts = HashMap::new();
+            let mut chart_budget = (0, 0);
             let empty_template = slides::Template::default();
             for i in section_indices(range, slides.len())? {
+                crate::limits::check_request()?;
                 let slide = slides[i];
                 let id = slide
                     .attributes()
@@ -444,19 +500,31 @@ fn ooxml(
                 let s = pkg.text(p)?;
                 let x = xml(&s)?;
                 let mut sec = Section::new("slide", p).indexed(i);
-                let (r, types) = relationships(pkg, p)?;
-                let slide_rules = Rules {
-                    rels: r,
-                    ..Rules::default()
-                };
-                let flow = Flow {
-                    kind,
-                    base: p,
-                    rules: &slide_rules,
-                };
+                let parts = part_relationships(pkg, p)?;
+                let types = &parts.types;
                 let tree = desc(x.root(), "spTree")
                     .next()
                     .ok_or("slide shape tree missing")?;
+                let mut charts = HashMap::new();
+                for frame in desc(tree, "graphicFrame") {
+                    let Some(path) = child(frame, "graphic")
+                        .and_then(|n| child(n, "graphicData"))
+                        .and_then(|n| child(n, "chart"))
+                        .and_then(|n| parts.object(attr(n, "id")?, "chart"))
+                    else {
+                        continue;
+                    };
+                    match charts::read(pkg, path, positioned_size.is_some(), &mut chart_budget) {
+                        Ok(Some(chart)) => {
+                            charts.insert(frame.id(), chart);
+                        }
+                        Ok(None) => {}
+                        Err(_) => {
+                            crate::limits::check_request()?;
+                            doc.warn("Some presentation chart data could not be read.");
+                        }
+                    }
+                }
                 let template = if positioned_size.is_some()
                     && let Some(path) = types.get("slideLayout")
                 {
@@ -466,10 +534,25 @@ fn ooxml(
                 } else {
                     &empty_template
                 };
-                let reader = slides::SlideReader {
+                let colors = if positioned_size.is_some() {
+                    template.colors(x.root_element(), &palette)
+                } else {
+                    std::borrow::Cow::Borrowed(&palette)
+                };
+                let slide_rules = Rules {
+                    rels: parts.ids,
+                    ..Rules::default()
+                };
+                let flow = Flow {
+                    kind,
+                    base: p,
+                    rules: &slide_rules,
+                };
+                let mut reader = slides::SlideReader {
                     flow: &flow,
                     template,
-                    palette: &palette,
+                    palette: &colors,
+                    charts,
                 };
                 let mut frames = Vec::new();
                 for shape in tree.children().filter(|c| c.is_element()) {
@@ -477,7 +560,7 @@ fn ooxml(
                     if positioned_size.is_some() {
                         reader.collect(shape, slides::IDENTITY, &mut sec.blocks, &mut frames)?;
                     } else {
-                        flow.blocks(shape, &mut sec.blocks)?;
+                        reader.blocks(shape, &mut sec.blocks)?;
                     }
                     if let Some(bounds) = slide_size
                         && off_slide(shape, bounds)
@@ -492,7 +575,7 @@ fn ooxml(
                     }
                 }
                 if let Some((w, h)) = positioned_size {
-                    let background = slides::background(x.root_element(), &palette)
+                    let background = slides::background(x.root_element(), &colors)
                         .or_else(|| template.background.clone());
                     if !frames.is_empty() || background.is_some() {
                         sec.slide_layout = Some(SlideLayout {
@@ -505,6 +588,15 @@ fn ooxml(
                 if let Some(p) = types.get("notesSlide") {
                     let s = pkg.text(p)?;
                     let x = xml(&s)?;
+                    let note_rules = Rules {
+                        rels: relationships(pkg, p)?.0,
+                        ..Rules::default()
+                    };
+                    let flow = Flow {
+                        kind,
+                        base: p,
+                        rules: &note_rules,
+                    };
                     for sp in desc(x.root(), "sp") {
                         if desc(sp, "ph").any(|p| attr(p, "type") == Some("body")) {
                             let start = sec.blocks.len();
@@ -520,7 +612,7 @@ fn ooxml(
                 doc.sections.push(sec);
             }
         }
-        "xlsx" => return crate::sheets::xlsx(pkg, doc, root, &rules.rels, &types, range),
+        "xlsx" => return crate::sheets::xlsx(pkg, doc, root, &rules.rels, &types, range, images),
         _ => return Err("unknown office format".into()),
     }
     Ok(doc)
@@ -735,6 +827,58 @@ fn length(v: Option<&str>) -> i64 {
     };
     (s[..cut].parse::<f64>().unwrap_or(0.) * scale) as i64
 }
+fn hwpx_paper(root: N) -> Option<DocumentPaper> {
+    let page = desc(root, "pagePr").find(|page| {
+        page.parent_element()
+            .is_some_and(|parent| tag(parent) == "secPr")
+    })?;
+    let read = |node, name| attr(node, name)?.parse::<u32>().ok();
+    let mut size = [read(page, "width")?, read(page, "height")?];
+    if size[1] > size[0] && attr(page, "landscape") == Some("NARROWLY") {
+        size.swap(0, 1);
+    }
+    let padding = ["top", "right", "bottom", "left"].map(|side| {
+        child(page, "margin")
+            .and_then(|m| read(m, side))
+            .unwrap_or(0)
+    });
+    DocumentPaper::new(size, padding)
+}
+
+fn hwpx_paragraph_style(node: N) -> Properties {
+    let mut props = Properties::new();
+    if let Some(align) = child(node, "align").and_then(|n| attr(n, "horizontal")) {
+        props.insert("align".into(), align.into());
+    }
+    if child(node, "breakSetting")
+        .is_some_and(|n| matches!(attr(n, "pageBreakBefore"), Some("1" | "true")))
+    {
+        props.insert("break-before".into(), "page".into());
+    }
+    if let Some(margins) = desc(node, "margin").next() {
+        for (side, key) in [
+            ("intent", "text-indent"),
+            ("left", "margin-left"),
+            ("right", "margin-right"),
+            ("prev", "margin-top"),
+            ("next", "margin-bottom"),
+        ] {
+            let value = child(margins, side)
+                .filter(|n| matches!(attr(*n, "unit"), Some("HWPUNIT") | None))
+                .and_then(|n| formatting::units(attr(n, "value"), 100.));
+            formatting::points(&mut props, key, value);
+        }
+    }
+    if let Some(spacing) = desc(node, "lineSpacing").next()
+        && attr(spacing, "type") == Some("PERCENT")
+        && let Some(percent) =
+            formatting::units(attr(spacing, "value"), 1.).filter(|n| (1. ..=1000.).contains(n))
+    {
+        props.insert("line-height".into(), format!("{percent}%"));
+    }
+    props
+}
+
 fn hwpx(pkg: &mut Package, range: Option<&SectionRange>) -> Result<Document> {
     let mut doc = Document::new("hwpx");
     let mut rules = Rules::default();
@@ -794,10 +938,7 @@ fn hwpx(pkg: &mut Package, range: Option<&SectionRange>) -> Result<Document> {
         }
         for n in desc(x.root(), "paraPr") {
             if let Some(id) = attr(n, "id") {
-                let mut props = Properties::new();
-                if let Some(align) = child(n, "align").and_then(|n| attr(n, "horizontal")) {
-                    props.insert("align".into(), align.into());
-                }
+                let props = hwpx_paragraph_style(n);
                 if let Some(head) = child(n, "heading").or_else(|| {
                     child(n, "switch")
                         .and_then(|switch| {
@@ -852,6 +993,7 @@ fn hwpx(pkg: &mut Package, range: Option<&SectionRange>) -> Result<Document> {
         let s = pkg.text(&p)?;
         let x = xml(&s)?;
         let mut sec = Section::new("section", &p);
+        sec.document_paper = hwpx_paper(x.root());
         Flow {
             kind: "hwpx",
             base: &p,

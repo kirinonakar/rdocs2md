@@ -365,6 +365,15 @@ fn document_bytes(d: &Document) -> usize {
                     .flatten()
                     .map(|cell| runs(&cell.runs) + blocks(&cell.blocks) + 64)
                     .sum(),
+                Block::Chart {
+                    properties,
+                    blocks: chart,
+                    graphic,
+                } => {
+                    properties.len() * 32
+                        + blocks(chart)
+                        + graphic.as_ref().map_or(0, |g| g.0.len())
+                }
             })
             .sum()
     }

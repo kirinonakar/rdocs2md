@@ -8,8 +8,10 @@ use std::{
 };
 mod word_format;
 mod word_lists;
+mod word_story;
 use word_format::WordFormatting;
 use word_lists::{WordListItem, WordListRef, WordLists};
+use word_story::{PageStories, WordStory, WordText};
 
 type Ole<'a> = cfb::CompoundFile<Cursor<&'a [u8]>>;
 pub fn u16le(b: &[u8], i: usize) -> Result<u16> {
@@ -59,7 +61,7 @@ pub fn parse(data: &[u8], images: bool, range: Option<&SectionRange>) -> Result<
     } else if ole.is_stream("/WordDocument") {
         word(&mut ole, range)
     } else if ole.is_stream("/PowerPoint Document") {
-        ppt(&mut ole, range)
+        ppt(&mut ole, images, range)
     } else if ole.is_stream("/Workbook") {
         crate::xls::parse(&stream(&mut ole, "/Workbook")?, range)
     } else {
@@ -841,6 +843,82 @@ fn hwp(ole: &mut Ole, images: bool, range: Option<&SectionRange>) -> Result<Docu
     }
     Ok(doc)
 }
+struct WordSection {
+    end: usize,
+    paper: Option<DocumentPaper>,
+    title_page: bool,
+    offsets: [u32; 2],
+    stories: [Option<std::ops::Range<usize>>; 6],
+}
+
+fn word_sections(data: &[u8], sections: &[u8]) -> Result<Vec<WordSection>> {
+    if sections.len() < 20 || !(sections.len() - 4).is_multiple_of(16) {
+        return Ok(Vec::new());
+    }
+    let count = (sections.len() - 4) / 16;
+    if count > CELL_LIMIT {
+        return Ok(Vec::new());
+    }
+    let mut bytes = 0;
+    let mut settings: Vec<WordSection> = Vec::with_capacity(count);
+    for index in 0..count {
+        crate::limits::check_request()?;
+        let end = u32le(sections, (index + 1) * 4).unwrap_or_default() as usize;
+        if end <= settings.last().map_or(0, |s| s.end) {
+            return Ok(Vec::new());
+        }
+        let sed = (count + 1) * 4 + index * 12;
+        let mut size = [12240, 15840];
+        let mut margins = [1440; 4];
+        let mut offsets = [720; 2];
+        let mut title_page = false;
+        if let Ok(offset) = u32le(sections, sed + 2)
+            && let Ok(len) = u16le(data, offset as usize)
+        {
+            let start = offset as usize + 2;
+            let mut props = data
+                .get(start..start + usize::from(len))
+                .unwrap_or_default();
+            bytes += props.len();
+            if bytes > PART_LIMIT {
+                return Ok(Vec::new());
+            }
+            while let Ok(code) = u16le(props, 0) {
+                let Some((value, rest)) = word_sprm_operand(code, &props[2..]) else {
+                    break;
+                };
+                if code == 0x300a {
+                    title_page = value.first() == Some(&1);
+                } else if let Ok(value) = u16le(value, 0) {
+                    match code {
+                        0xb01f => size[0] = value,
+                        0xb020 => size[1] = value,
+                        0x9023 => margins[0] = (value as i16).unsigned_abs(),
+                        0xb022 => margins[1] = value,
+                        0x9024 => margins[2] = (value as i16).unsigned_abs(),
+                        0xb021 => margins[3] = value,
+                        0xb017 => offsets[0] = value,
+                        0xb018 => offsets[1] = value,
+                        _ => {}
+                    }
+                }
+                props = rest;
+            }
+        }
+        settings.push(WordSection {
+            end,
+            paper: DocumentPaper::new(
+                size.map(|n| u32::from(n) * 5),
+                margins.map(|n| u32::from(n) * 5),
+            ),
+            title_page,
+            offsets: offsets.map(|n| u32::from(n) * 5),
+            stories: Default::default(),
+        });
+    }
+    Ok(settings)
+}
+
 fn word(ole: &mut Ole, range: Option<&SectionRange>) -> Result<Document> {
     let data = stream(ole, "/WordDocument")?;
     if u16le(&data, 0)? != 0xa5ec || u16le(&data, 2)? < 0xc1 {
@@ -862,6 +940,8 @@ fn word(ole: &mut Ole, range: Option<&SectionRange>) -> Result<Document> {
     let longs = u16le(&data, p)? as usize;
     p += 2;
     let main = u32le(&data, p + 12)? as usize;
+    let footnote_len = u32le(&data, p + 16)? as usize;
+    let header_len = u32le(&data, p + 20)? as usize;
     p += longs * 4;
     let pairs = u16le(&data, p)? as usize;
     if pairs < 34 {
@@ -900,156 +980,110 @@ fn word(ole: &mut Ole, range: Option<&SectionRange>) -> Result<Document> {
     if len < 4 || !(len - 4).is_multiple_of(12) {
         return Err("malformed Word piece table".into());
     }
-    let pieces = (len - 4) / 12;
     let mut doc = Document::new("doc");
-    let mut sec = Section::new("section", "WordDocument");
-    let mut line = Vec::new();
-    let mut line_pap = None;
-    let mut line_prm = 0;
+    let mut sections = word_fib_table(&data, &table, base, 6)
+        .map(|bytes| word_sections(&data, bytes))
+        .transpose()?
+        .unwrap_or_default();
+    if let Some(stories) = word_fib_table(&data, &table, base, 11).filter(|_| header_len != 0) {
+        if sections.is_empty() {
+            sections.push(WordSection {
+                end: main,
+                paper: None,
+                title_page: false,
+                offsets: [3600; 2],
+                stories: Default::default(),
+            });
+        }
+        PageStories::read_ranges(&mut sections, stories, main + footnote_len, header_len);
+    }
+    let facing_pages = word_fib_table(&data, &table, base, 31)
+        .and_then(|dop| u16le(dop, 0).ok())
+        .is_some_and(|flags| flags & 1 != 0);
+    let section_index = |cp| {
+        sections
+            .partition_point(|s| s.end <= cp)
+            .min(sections.len().saturating_sub(1))
+    };
+    let section_at = |index: usize| {
+        let mut section = Section::new("section", "WordDocument");
+        section.document_paper = sections.get(index).and_then(|settings| settings.paper);
+        section
+    };
+    let text = WordText::new(&data, plc, &formatting, &paps)?;
+    let mut page_stories = PageStories::default();
+    let mut attach_parts = |doc: &mut Document,
+                            section: &mut Section,
+                            page: usize,
+                            section_index: usize,
+                            first: bool|
+     -> Result<()> {
+        if let Some(settings) = sections.get(section_index) {
+            let slot = if first && settings.title_page {
+                2
+            } else {
+                usize::from(facing_pages && page.is_multiple_of(2))
+            };
+            if page_stories.attach(section, settings, slot, &text, ttp)? {
+                doc.warn("Some Word headers or footers could not be read.");
+            }
+            if section.word_page_parts.is_some() {
+                section.properties.insert("page".into(), format!("{page}"));
+            }
+        }
+        Ok(())
+    };
+    let mut current_section = section_index(0);
+    let mut first_page = true;
+    let mut sec = section_at(current_section);
     let mut next_list = |pap: Option<&WordPap>, prm| {
         let (style, direct) = pap.map(|pap| (pap.style, pap.list)).unwrap_or_default();
         lists.next_item(formatting.paragraph_list(style, direct, prm))
     };
-    let mut fields = Vec::new();
     let mut index = 1;
     let mut selected = range.is_none_or(|r| r.contains(index));
+    let mut story = WordStory::new(ttp);
+    let mut stopped = false;
     let mut text_bytes = 0;
-    let mut tables = WordTables {
-        ttp,
-        ..WordTables::default()
-    };
-    for n in 0..pieces {
-        let cp = u32le(plc, n * 4)? as usize;
-        let end = (u32le(plc, (n + 1) * 4)? as usize).min(main);
-        if cp >= main {
-            break;
+    text.walk(0..main, &mut text_bytes, |cp, c, pap, prm, style| {
+        if !story.visible(c)? {
+            return Ok(true);
         }
-        let chars = end.checked_sub(cp).ok_or("unsorted Word piece table")?;
-        let pcd = (pieces + 1) * 4 + n * 8;
-        let fc = u32le(plc, pcd + 2)?;
-        let prm = u16le(plc, pcd + 6)?;
-        let compressed = fc & 0x40000000 != 0;
-        let pos = (fc & 0x3fffffff) as usize;
-        let text = if compressed {
-            let b = data
-                .get(pos / 2..pos / 2 + chars)
-                .ok_or("Word piece out of bounds")?;
-            encoding_rs::WINDOWS_1252.decode(b).0
-        } else {
-            Cow::Owned(utf16(
-                data.get(pos..pos + 2 * chars)
-                    .ok_or("Word Unicode piece out of bounds")?,
-            )?)
-        };
-        text_bytes += text.len();
-        if text_bytes > PART_LIMIT {
-            return Err("Word text exceeds limit".into());
-        }
-        // Property pages use byte offsets, including for UTF-16 text.
-        let mut offset = if compressed { pos / 2 } else { pos };
-        let mut run_style = None;
-        for c in text.chars() {
-            let pap = word_pap_at(&paps, offset);
-            let style_key = (pap.map_or(0, |p| p.style), formatting.index_at(offset));
-            if run_style.as_ref().is_none_or(|(key, _)| *key != style_key) {
-                run_style = Some((style_key, formatting.resolve(style_key.0, style_key.1, prm)));
+        if c == '\u{c}' {
+            if selected {
+                story.finish(&mut sec, &mut next_list);
+                attach_parts(&mut doc, &mut sec, index, current_section, first_page)?;
+                doc.sections
+                    .push(std::mem::take(&mut sec).indexed(index - 1));
             }
-            let style = run_style.as_ref().unwrap().1.for_char(c);
-            offset += if compressed { 1 } else { c.len_utf16() * 2 };
-            match c {
-                '\u{13}' => {
-                    if fields.len() > 64 {
-                        return Err("excessive Word field depth".into());
-                    }
-                    fields.push(false)
-                }
-                '\u{14}' => {
-                    if let Some(s) = fields.last_mut() {
-                        *s = true
-                    }
-                }
-                '\u{15}' => {
-                    fields.pop();
-                }
-                _ if fields.contains(&false) => {}
-                '\u{c}' => {
-                    for block in tables.finish() {
-                        sec.blocks.push(block);
-                    }
-                    if selected {
-                        let pap = line_pap.take();
-                        if !line.is_empty() {
-                            word_paragraph(
-                                &mut sec,
-                                std::mem::take(&mut line),
-                                pap,
-                                next_list(pap, line_prm),
-                            );
-                        }
-                        doc.sections.push(sec.indexed(index - 1));
-                        sec = Section::new("section", "WordDocument");
-                    }
-                    if range.is_some_and(|r| r.ends_at(index)) {
-                        return Ok(doc);
-                    }
-                    index += 1;
-                    selected = range.is_none_or(|r| r.contains(index));
-                }
-                _ if !selected => {
-                    if matches!(c, '\r' | '\u{7}') && !pap.is_some_and(|p| p.ttp || p.inner_ttp) {
-                        next_list(pap, prm);
-                    }
-                }
-                _ if tables.enter_table(pap) => {
-                    let previous_pap = line_pap.take();
-                    if !line.is_empty() {
-                        word_paragraph(
-                            &mut sec,
-                            std::mem::take(&mut line),
-                            previous_pap,
-                            next_list(previous_pap, line_prm),
-                        );
-                    }
-                    if matches!(c, '\r' | '\u{7}') && !pap.is_some_and(|p| p.ttp || p.inner_ttp) {
-                        next_list(pap, prm);
-                    }
-                    tables.push(c, pap, style);
-                }
-                _ => {
-                    for block in tables.finish() {
-                        sec.blocks.push(block);
-                    }
-                    line_pap = pap.or(line_pap);
-                    line_prm = prm;
-                    match c {
-                        '\r' | '\u{7}' => {
-                            let pap = line_pap.take();
-                            word_paragraph(
-                                &mut sec,
-                                std::mem::take(&mut line),
-                                pap,
-                                next_list(pap, prm),
-                            );
-                        }
-                        '\u{b}' => word_push_char(&mut line, '\n', style),
-                        '\t' => word_push_char(&mut line, '\t', style),
-                        _ if !c.is_control() => word_push_char(&mut line, c, style),
-                        _ => {}
-                    }
-                }
+            if range.is_some_and(|r| r.ends_at(index)) {
+                stopped = true;
+                return Ok(false);
             }
+            index += 1;
+            selected = range.is_none_or(|r| r.contains(index));
+            let next = section_index(cp);
+            first_page = next != current_section;
+            current_section = next;
+            if selected {
+                sec = section_at(current_section);
+            }
+        } else if selected {
+            story.push(&mut sec, c, pap, prm, style, &mut next_list);
+        } else if matches!(c, '\r' | '\u{7}') && !pap.is_some_and(|p| p.ttp || p.inner_ttp) {
+            next_list(pap, prm);
         }
+        Ok(true)
+    })?;
+    if stopped {
+        return Ok(doc);
     }
     if let Some(range) = range {
         range.validate(index)?;
     }
     if selected {
-        for block in tables.finish() {
-            sec.blocks.push(block);
-        }
-        if !line.is_empty() {
-            word_paragraph(&mut sec, line, line_pap, next_list(line_pap, line_prm));
-        }
+        story.finish(&mut sec, &mut next_list);
+        attach_parts(&mut doc, &mut sec, index, current_section, first_page)?;
         doc.sections.push(sec.indexed(index - 1));
     }
     Ok(doc)
@@ -1081,6 +1115,9 @@ fn word_paragraph(
             _ => pap.outline,
         });
         let mut properties = Properties::new();
+        if let Some(align) = pap.and_then(|p| p.align) {
+            properties.insert("align".into(), align.into());
+        }
         let list = item.map(|item| {
             properties.insert("list-id".into(), item.identity.to_string());
             if let Some(number) = item.number {
@@ -2120,7 +2157,124 @@ fn shape_text(b: &[u8], sec: &mut Section, depth: usize) -> Result<()> {
     }
     Ok(())
 }
-fn ppt(ole: &mut Ole, range: Option<&SectionRange>) -> Result<Document> {
+
+fn ppt_text_key(block: &Block) -> Option<String> {
+    let Block::Paragraph { runs, .. } = block else {
+        return None;
+    };
+    Some(runs.iter().map(|r| r.text.as_str()).collect())
+}
+
+fn ppt_anchor(body: &[u8]) -> Option<[f64; 4]> {
+    let bounds = match body.len() {
+        8 => [2, 0, 4, 6].map(|i| f64::from(u16le(body, i).unwrap_or_default() as i16) / 6.),
+        16.. => [0, 4, 8, 12].map(|i| f64::from(u32le(body, i).unwrap_or_default() as i32) / 6.),
+        _ => return None,
+    };
+    let [left, top, right, bottom] = bounds;
+    (bounds.iter().all(|v| v.abs() <= 20000.) && right > left && bottom > top).then_some([
+        left,
+        top,
+        right - left,
+        bottom - top,
+    ])
+}
+
+struct PptFrames<'a> {
+    blocks: &'a [Block],
+    outline: &'a [std::ops::Range<usize>],
+    text_indices: HashMap<String, Option<usize>>,
+    used: HashSet<usize>,
+    frames: Vec<SlideFrame>,
+}
+
+impl PptFrames<'_> {
+    fn collect(&mut self, body: &[u8], depth: usize) -> Result<()> {
+        if depth > 64 {
+            return Err("PPT record depth limit exceeded".into());
+        }
+        for shape in children(body) {
+            crate::limits::check_request()?;
+            let shape = shape?;
+            match shape.kind {
+                0xf004 => self.shape(shape.body)?,
+                0x040c | 0xf002 | 0xf003 => self.collect(shape.body, depth + 1)?,
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn shape(&mut self, body: &[u8]) -> Result<()> {
+        let mut anchor = None;
+        let mut textbox = None;
+        for part in children(body) {
+            let part = part?;
+            match part.kind {
+                0xf00a if u32le(part.body, 4).is_ok_and(|flags| flags & 0x409 != 0) => {
+                    return Ok(());
+                }
+                0xf010 => anchor = ppt_anchor(part.body),
+                0xf00d => textbox = Some(part.body),
+                _ => {}
+            }
+        }
+        let (Some([x, y, w, h]), Some(textbox)) = (anchor, textbox) else {
+            return Ok(());
+        };
+        let mut reference = None;
+        let mut inline = Section::default();
+        for record in children(textbox) {
+            let record = record?;
+            match record.kind {
+                3998 => {
+                    reference = u32le(record.body, 0)
+                        .ok()
+                        .and_then(|i| self.outline.get(i as usize))
+                        .cloned()
+                }
+                4000 | 4008 => ppt_text(&record, &mut inline, false)?,
+                _ => {}
+            }
+        }
+        let blocks = reference.or_else(|| {
+            let text = ppt_text_key(inline.blocks.first()?)?;
+            let start = (*self.text_indices.get(&text)?)?;
+            let end = start + inline.blocks.len();
+            self.blocks
+                .get(start..end)?
+                .iter()
+                .zip(&inline.blocks)
+                .all(|(a, b)| ppt_text_key(a) == ppt_text_key(b))
+                .then_some(start..end)
+        });
+        let Some(blocks) =
+            blocks.filter(|b| !b.is_empty() && !b.clone().any(|i| self.used.contains(&i)))
+        else {
+            return Ok(());
+        };
+        let title = matches!(
+            self.blocks.get(blocks.start),
+            Some(Block::Paragraph { heading: 1, .. })
+        );
+        self.used.extend(blocks.clone());
+        self.frames.push(SlideFrame {
+            transform: [1., 0., 0., 1., x, y],
+            size: [w, h],
+            blocks,
+            shape: None,
+            graphic: None,
+            text: SlideText {
+                size: if title { 32. } else { 22. },
+                padding: [9.6, 4.8, 9.6, 4.8],
+                vertical: "start",
+            },
+        });
+        Ok(())
+    }
+}
+
+fn ppt(ole: &mut Ole, images: bool, range: Option<&SectionRange>) -> Result<Document> {
     let data = stream(ole, "/PowerPoint Document")?;
     let user = stream(ole, "/Current User")?;
     let cu = record(&user, 0)?;
@@ -2172,8 +2326,17 @@ fn ppt(ole: &mut Ole, range: Option<&SectionRange>) -> Result<Document> {
     }
     let mut doc = Document::new("ppt");
     let mut slides = Vec::new();
+    let mut size = None;
     for r in children(d.body) {
         let r = r?;
+        if images
+            && r.kind == 1001
+            && let (Ok(w), Ok(h)) = (u32le(r.body, 0), u32le(r.body, 4))
+            && (576..=32256).contains(&w)
+            && (576..=32256).contains(&h)
+        {
+            size = Some([f64::from(w) / 6., f64::from(h) / 6.]);
+        }
         if r.kind == 4080 && r.instance == 0 {
             let mut title = false;
             for item in children(r.body) {
@@ -2181,20 +2344,34 @@ fn ppt(ole: &mut Ole, range: Option<&SectionRange>) -> Result<Document> {
                 if item.kind == 1011 {
                     title = false;
                     let id = u32le(item.body, 0)?;
-                    slides.push((id, Section::new("slide", format!("persist:{id}"))))
+                    slides.push((
+                        id,
+                        Section::new("slide", format!("persist:{id}")),
+                        Vec::new(),
+                    ))
                 } else if item.kind == 3999 {
                     title = ppt_title(&item);
+                    if size.is_some()
+                        && range.is_none_or(|r| r.contains(slides.len()))
+                        && let Some((_, section, outline)) = slides.last_mut()
+                    {
+                        let start = section.blocks.len();
+                        outline.push(start..start);
+                    }
                 } else if matches!(item.kind, 4000 | 4008)
                     && range.is_none_or(|r| r.contains(slides.len()))
-                    && let Some((_, s)) = slides.last_mut()
+                    && let Some((_, s, outline)) = slides.last_mut()
                 {
-                    ppt_text(&item, s, std::mem::take(&mut title))?
+                    ppt_text(&item, s, std::mem::take(&mut title))?;
+                    if let Some(range) = outline.last_mut() {
+                        range.end = s.blocks.len();
+                    }
                 }
             }
         }
     }
     for i in section_indices(range, slides.len())? {
-        let (id, sec) = &mut slides[i];
+        let (id, sec, outline) = &mut slides[i];
         let mut sec = std::mem::take(sec).indexed(i);
         if let Some(p) = ids.get(id) {
             let r = record(&data, *p)?;
@@ -2211,6 +2388,32 @@ fn ppt(ole: &mut Ole, range: Option<&SectionRange>) -> Result<Document> {
                     && !text.contains(&runs.iter().map(|r| r.text.as_str()).collect::<String>())
                 {
                     sec.blocks.push(b)
+                }
+            }
+            if let Some(size) = size {
+                let mut text_indices = HashMap::new();
+                for (index, block) in sec.blocks.iter().enumerate() {
+                    if let Some(text) = ppt_text_key(block) {
+                        text_indices
+                            .entry(text)
+                            .and_modify(|i| *i = None)
+                            .or_insert(Some(index));
+                    }
+                }
+                let mut drawing = PptFrames {
+                    blocks: &sec.blocks,
+                    outline,
+                    text_indices,
+                    used: HashSet::new(),
+                    frames: Vec::new(),
+                };
+                drawing.collect(r.body, 0)?;
+                if !drawing.frames.is_empty() {
+                    sec.slide_layout = Some(SlideLayout {
+                        size,
+                        background: None,
+                        frames: drawing.frames,
+                    });
                 }
             }
         }
@@ -2262,6 +2465,83 @@ mod tests {
         doc.sections.push(section);
         let md = crate::render::render(&doc, "md", "semantic", &Properties::new()).unwrap();
         assert_eq!(md, "# PPT title\n\nBody\n\n");
+    }
+
+    #[test]
+    fn powerpoint_drawings_position_outline_text_in_shape_order() {
+        fn atom(kind: u16, version: u16, body: &[u8]) -> Vec<u8> {
+            [
+                version.to_le_bytes().as_slice(),
+                &kind.to_le_bytes(),
+                &(body.len() as u32).to_le_bytes(),
+                body,
+            ]
+            .concat()
+        }
+        let mut stream = Vec::new();
+        let mut shapes = Vec::new();
+        for (index, coordinates) in [(1u32, [300i16, 600, 1800, 900]), (0, [60, 120, 2400, 240])] {
+            let coords: Vec<_> = coordinates.into_iter().flat_map(i16::to_le_bytes).collect();
+            let textbox = atom(0xf00d, 0xf, &atom(3998, 0, &index.to_le_bytes()));
+            shapes.extend(atom(
+                0xf004,
+                0xf,
+                &[atom(0xf010, 0, &coords), textbox].concat(),
+            ));
+        }
+        let slide = atom(1006, 0xf, &atom(0x040c, 0xf, &atom(0xf002, 0xf, &shapes)));
+        let slide_offset = stream.len() as u32;
+        stream.extend(slide);
+        let document_offset = stream.len() as u32;
+        let size = [5760u32.to_le_bytes(), 3240u32.to_le_bytes()].concat();
+        let slide_list = [
+            atom(1011, 0, &2u32.to_le_bytes()),
+            atom(3999, 0, &0u32.to_le_bytes()),
+            atom(4008, 0, b"Placed title"),
+            atom(3999, 0, &1u32.to_le_bytes()),
+            atom(4008, 0, b"Placed body"),
+        ]
+        .concat();
+        stream.extend(atom(
+            1000,
+            0xf,
+            &[atom(1001, 0, &size), atom(4080, 0xf, &slide_list)].concat(),
+        ));
+        let persist_offset = stream.len() as u32;
+        let directory = [0x0020_0001u32, document_offset, slide_offset]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<_>>();
+        stream.extend(atom(6002, 0, &directory));
+        let edit_offset = stream.len() as u32;
+        let edit = [0u32, 0, 0, persist_offset, 1]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<_>>();
+        stream.extend(atom(4085, 0, &edit));
+        let current = atom(
+            4086,
+            0,
+            &[
+                0u32.to_le_bytes(),
+                0u32.to_le_bytes(),
+                edit_offset.to_le_bytes(),
+            ]
+            .concat(),
+        );
+        let mut file = cfb::CompoundFile::create(Cursor::new(Vec::new())).unwrap();
+        for (name, bytes) in [("/PowerPoint Document", stream), ("/Current User", current)] {
+            file.create_stream(name).unwrap().write_all(&bytes).unwrap();
+        }
+        let doc = crate::convert(&file.into_inner().into_inner(), true).unwrap();
+        let html = crate::render::render(&doc, "html", "hybrid", &Properties::new()).unwrap();
+        assert!(html.contains("viewBox=\"0 0 960 540\""));
+        assert!(html.contains("matrix(1.000000 0.000000 0.000000 1.000000 100.000000 50.000000)"));
+        assert!(html.find("Placed body").unwrap() < html.find("Placed title").unwrap());
+        assert_eq!(html.matches("Placed title").count(), 1);
+        assert_eq!(html.matches("Placed body").count(), 1);
+        let md = crate::render::render(&doc, "md", "hybrid", &Properties::new()).unwrap();
+        assert!(md.find("Placed title").unwrap() < md.find("Placed body").unwrap());
     }
 
     /// One property record with a style index and the given modifiers, as a
@@ -2441,6 +2721,18 @@ mod tests {
         table.extend_from_slice(&(0x4000_0000 | (2 * TEXT as u32)).to_le_bytes());
         table.extend_from_slice(&[0, 0]);
 
+        let sed = FIB_PAIRS + 6 * 8;
+        word[sed..sed + 4].copy_from_slice(&(table.len() as u32).to_le_bytes());
+        word[sed + 4..sed + 8].copy_from_slice(&20u32.to_le_bytes());
+        let sepx = fc + 16;
+        table.extend_from_slice(&[0; 4]);
+        table.extend_from_slice(&chars.to_le_bytes());
+        table.extend_from_slice(&[0; 2]);
+        table.extend_from_slice(&(sepx as u32).to_le_bytes());
+        table.extend_from_slice(&[0; 6]);
+        word[sepx..sepx + 14].copy_from_slice(&[
+            12, 0, 0x1f, 0xb0, 0xe0, 0x2e, 0x20, 0xb0, 0x20, 0x4e, 0x23, 0x90, 0x30, 0xfd,
+        ]);
         let mut file = cfb::CompoundFile::create(Cursor::new(Vec::new())).unwrap();
         for (name, bytes) in [("/WordDocument", word), ("/0Table", table), ("/Data", data)] {
             file.create_stream(name).unwrap().write_all(&bytes).unwrap();
@@ -2462,6 +2754,17 @@ mod tests {
             "{md}"
         );
         let html = crate::render::render(&doc, "html", "hybrid", &Properties::new()).unwrap();
+        let page = crate::render::render_with_layout(
+            &doc,
+            "html",
+            "hybrid",
+            crate::render::HtmlLayout::Document,
+            &Properties::new(),
+        )
+        .unwrap();
+        assert!(page.contains(
+            "--paper-width:600pt;--paper-height:1000pt;--paper-padding:36pt 72pt 72pt 72pt"
+        ));
         assert!(
             html.contains("<span style=\"background-color:#d9d9d9;\"><strong>Before</strong></span><u>&nbsp;</u>"),
             "{html}"
@@ -2488,6 +2791,141 @@ mod tests {
             assert!(style.contains(property), "{property} missing from {style}");
         }
         assert!(!html.contains("#ddeeff"));
+    }
+
+    #[test]
+    fn word_page_parts_select_variants_inherit_sections_and_keep_field_results() {
+        const FIB_PAIRS: usize = 154;
+        const MAIN: usize = 1024;
+        const HEADER: usize = 1280;
+        const SEPX: usize = 1600;
+        let body = b"First body\r\x0cSecond body\r\x0cThird body\r\x0cFourth body\r";
+        let footnote = b"Footnote is outside the header story.\r";
+        let parts = [
+            "Separator does not belong on page\r\r",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "Even header\r\r",
+            "Inherited header\r\r",
+            "Even footer\r\r",
+            "Old default footer\r\r",
+            "첫 머리글\r\r",
+            "Page \u{13} PAGE \u{14}1\u{15}\r\r",
+            "",
+            "",
+            "",
+            "Updated footer\r\r",
+            "",
+            "",
+        ];
+        let mut header = Vec::new();
+        let mut plcf_hdd = Vec::new();
+        for part in parts {
+            plcf_hdd.extend((header.len() as u32 / 2).to_le_bytes());
+            header.extend(part.encode_utf16().flat_map(u16::to_le_bytes));
+        }
+        plcf_hdd.extend((header.len() as u32 / 2).to_le_bytes());
+        plcf_hdd.extend([0; 4]); // Undefined trailing CP.
+        header.extend([13, 0]); // Final paragraph mark for the entire header subdocument.
+        let mut word = vec![0; 2048];
+        word[..4].copy_from_slice(&[0xec, 0xa5, 0xc1, 0]);
+        word[32..34].copy_from_slice(&14u16.to_le_bytes());
+        word[62..64].copy_from_slice(&22u16.to_le_bytes());
+        word[152..154].copy_from_slice(&93u16.to_le_bytes());
+        for (offset, length) in [
+            (76, body.len()),
+            (80, footnote.len()),
+            (84, header.len() / 2),
+        ] {
+            word[offset..offset + 4].copy_from_slice(&(length as u32).to_le_bytes());
+        }
+        word[MAIN..MAIN + body.len()].copy_from_slice(body);
+        word[MAIN + body.len()..MAIN + body.len() + footnote.len()].copy_from_slice(footnote);
+        word[HEADER..HEADER + header.len()].copy_from_slice(&header);
+        // Title page and first section's offsets of 27 pt and 18 pt.
+        let section_props = [
+            11, 0, 0x0a, 0x30, 1, 0x17, 0xb0, 0x1c, 2, 0x18, 0xb0, 0x68, 1,
+        ];
+        word[SEPX..SEPX + section_props.len()].copy_from_slice(&section_props);
+        let body_section_end = body
+            .iter()
+            .enumerate()
+            .filter(|&(_, c)| *c == 12)
+            .nth(1)
+            .unwrap()
+            .0
+            + 1;
+        let mut sed = vec![0; 36];
+        sed[4..8].copy_from_slice(&(body_section_end as u32).to_le_bytes());
+        sed[8..12].copy_from_slice(&(body.len() as u32).to_le_bytes());
+        sed[14..18].copy_from_slice(&(SEPX as u32).to_le_bytes());
+        sed[26..30].copy_from_slice(&u32::MAX.to_le_bytes());
+        let header_cp = (body.len() + footnote.len()) as u32;
+        let mut clx = vec![2, 28, 0, 0, 0];
+        for value in [0, header_cp, header_cp + header.len() as u32 / 2] {
+            clx.extend(value.to_le_bytes());
+        }
+        for fc in [0x4000_0000 | (2 * MAIN as u32), HEADER as u32] {
+            clx.extend([0; 2]);
+            clx.extend(fc.to_le_bytes());
+            clx.extend([0; 2]);
+        }
+        let mut table = Vec::new();
+        for (index, bytes) in [
+            (6, sed.as_slice()),
+            (11, &plcf_hdd),
+            (31, &[1, 0]),
+            (33, &clx),
+        ] {
+            let pair = FIB_PAIRS + index * 8;
+            word[pair..pair + 4].copy_from_slice(&(table.len() as u32).to_le_bytes());
+            word[pair + 4..pair + 8].copy_from_slice(&(bytes.len() as u32).to_le_bytes());
+            table.extend(bytes);
+        }
+        let mut file = cfb::CompoundFile::create(Cursor::new(Vec::new())).unwrap();
+        for (name, bytes) in [("/WordDocument", word), ("/0Table", table)] {
+            file.create_stream(name).unwrap().write_all(&bytes).unwrap();
+        }
+        let input = file.into_inner().into_inner();
+        let doc = crate::convert(&input, false).unwrap();
+        assert_eq!(doc.sections.len(), 4);
+        for (i, header, footer) in [
+            (0, "첫 머리글", "Page 1"),
+            (1, "Even header", "Even footer"),
+            (2, "Inherited header", "Updated footer"),
+            (3, "Even header", "Even footer"),
+        ] {
+            let sec = &doc.sections[i];
+            let paragraph_text = |b: &Block| match b {
+                Block::Paragraph { runs, .. } => {
+                    runs.iter().map(|r| r.text.as_str()).collect::<String>()
+                }
+                _ => panic!("Expected Word paragraph"),
+            };
+            assert_eq!(paragraph_text(&sec.blocks[0]), header);
+            assert_eq!(paragraph_text(sec.blocks.last().unwrap()), footer);
+        }
+        let first = crate::convert_range(&input, false, Some("1")).unwrap();
+        let html = crate::render::render_with_layout(
+            &first,
+            "html",
+            "hybrid",
+            crate::render::HtmlLayout::Document,
+            &Properties::new(),
+        )
+        .unwrap();
+        assert!(html.contains("<header class=\"word-page-part word-page-header\" data-variant=\"first\" style=\"--word-part-gap:45.00pt\""));
+        assert!(html.contains("<footer class=\"word-page-part word-page-footer\" data-variant=\"first\" style=\"--word-part-gap:54.00pt\""));
+        assert!(html.find("첫 머리글").unwrap() < html.find("First body").unwrap());
+        assert!(html.find("First body").unwrap() < html.find("Page 1").unwrap());
+        assert!(!html.contains("Separator does not belong") && !html.contains(" PAGE "));
+        let third = crate::convert_range(&input, false, Some("3")).unwrap();
+        let md = crate::render::render(&third, "md", "hybrid", &Properties::new()).unwrap();
+        assert!(md.contains("Inherited header") && md.contains("Updated footer"));
+        assert!(!md.contains("Even header"));
     }
 
     #[test]
