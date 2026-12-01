@@ -1,4 +1,4 @@
-use super::{Access, INLINE, Reply, call, definitions, path_context};
+use super::{ARGUMENT_HINT, Access, INLINE, Reply, call, definitions, path_context};
 use crate::{limits, model::Result, recover_document, support};
 use serde_json::{Value, json};
 use std::{
@@ -130,7 +130,8 @@ impl Session {
                 };
                 self.phase = 1;
                 let scope = path_context(&self.root, self.allow_outside_root);
-                let instructions = format!("{scope} Use ranges or output_path for large results.");
+                let instructions =
+                    format!("{scope} {ARGUMENT_HINT} Use ranges or output_path for large results.");
                 json!({"protocolVersion":v,"capabilities":{"tools":{}},"serverInfo":{"name":"rdocs2md","version":env!("CARGO_PKG_VERSION")},"instructions":instructions})
             }
             _ if self.phase != 2 => {
@@ -142,19 +143,20 @@ impl Session {
                 let Some(def) = self.defs.iter().find(|d| d["name"] == name) else {
                     return Some(rpc_error(id, -32602, "Unknown tool"));
                 };
-                let empty = json!({});
-                let args = p.get("arguments").unwrap_or(&empty);
-                let Some(obj) = args.as_object() else {
+                let mut args = p.get("arguments").cloned().unwrap_or_else(|| json!({}));
+                let Some(obj) = args.as_object_mut() else {
                     return Some(rpc_error(id, -32602, "arguments must be an object"));
                 };
                 let schema = &def["inputSchema"];
+                let properties = &schema["properties"];
+                obj.retain(|k, v| !(properties[k]["type"] == "string" && v.as_str() == Some("")));
                 if schema["required"]
                     .as_array()
                     .unwrap()
                     .iter()
                     .any(|k| obj.get(k.as_str().unwrap()).is_none())
                     || obj.iter().any(|(k, v)| {
-                        let spec = &schema["properties"][k];
+                        let spec = &properties[k];
                         spec.is_null()
                             || match spec["type"].as_str() {
                                 Some("boolean") => !v.is_boolean(),
@@ -200,7 +202,7 @@ impl Session {
                         token: request_id(token).then(|| token.clone()),
                     },
                     name: name.into(),
-                    args: args.clone(),
+                    args,
                 });
                 return None;
             }

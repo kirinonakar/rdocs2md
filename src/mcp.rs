@@ -24,6 +24,8 @@ const INLINE: usize = 512 * 1024;
 const CACHE_ENTRIES: usize = 8;
 const CACHE_BYTES: usize = 128 * MIB;
 const RANGE_HINT: &str = "1-based inclusive sections, e.g. 1-3,5.";
+const OPTIONAL_RANGE_HINT: &str = "Omit to use the entire document. Supply a 1-based inclusive range only to select sections, e.g. 1-3,5.";
+const ARGUMENT_HINT: &str = "Include required arguments and only the optional arguments needed for the task. Omit unused optional keys entirely, including on retries. Do not send empty strings or placeholder values for them.";
 
 fn path_context(root: &Path, allow_outside_root: bool) -> String {
     let root = root.display().to_string();
@@ -50,7 +52,7 @@ fn definitions(root: &Path, allow_outside_root: bool) -> Vec<Value> {
     for (name, description) in [
         (
             "convert_document",
-            "Convert one document. Use output_path for large results.",
+            r#"Convert one document. Use output_path for large results. Example for a whole PDF: {"path":"report.pdf","format":"html","layout":"document","output_path":"report.html"}."#,
         ),
         (
             "inspect_document",
@@ -110,9 +112,14 @@ fn definitions(root: &Path, allow_outside_root: bool) -> Vec<Value> {
             props["layout"] = json!({"type":"string","default":"flow","description":"Use flow or document for HTML page layout. Markdown ignores this option."});
             props["extract_images"] = json!({"type":"boolean","description":"Save separate image files. If false, image_dir is ignored."});
             props["include_images"] = json!({"type":"boolean","description":"Keep images embedded in HTML when exporting copies."});
-            props["image_dir"] = json!({"type":"string","description":"Export images here unless extract_images is false. Parent must exist."});
-            props["range"] = json!({"type":"string","description":RANGE_HINT});
-            props["sheet"] = json!({"type":"string","description":"XLS/XLSX sheet title or 1-based number. Ignored for other input formats."});
+            props["image_dir"] = json!({"type":"string","description":"Set only to export images to a specific directory. Parent must exist. Omit when extract_images is false."});
+            let range_hint = if name == "extract_document_range" {
+                RANGE_HINT
+            } else {
+                OPTIONAL_RANGE_HINT
+            };
+            props["range"] = json!({"type":"string","description":range_hint});
+            props["sheet"] = json!({"type":"string","description":"Set only when selecting a specific XLS/XLSX sheet by title or 1-based number. Omit for other input formats."});
             if name != "convert_documents" {
                 props["output_path"] = json!({"type":"string","description":"New file with extension matching format."});
             }
@@ -121,7 +128,7 @@ fn definitions(root: &Path, allow_outside_root: bool) -> Vec<Value> {
             props["query"] = json!({"type":"string","minLength":1,"maxLength":1024});
             props["case_sensitive"] = json!({"type":"boolean","default":false});
             props["limit"] = json!({"type":"integer","minimum":1,"maximum":search::MAX_LIMIT,"default":search::DEFAULT_LIMIT,"description":"Total matches per call."});
-            props["range"] = json!({"type":"string","description":RANGE_HINT});
+            props["range"] = json!({"type":"string","description":OPTIONAL_RANGE_HINT});
             required.push("query");
         }
         if name == "extract_document_range" {
@@ -130,7 +137,7 @@ fn definitions(root: &Path, allow_outside_root: bool) -> Vec<Value> {
         let description = if name == "list_supported_formats" {
             description.to_owned()
         } else {
-            format!("{description} {scope}")
+            format!("{description} {ARGUMENT_HINT} {scope}")
         };
         tools.push(json!({"name":name,"description":description,"inputSchema":{"type":"object","properties":props,"required":required,"additionalProperties":false}}));
     }

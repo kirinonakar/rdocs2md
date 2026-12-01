@@ -491,12 +491,13 @@ fn mcp_advertises_and_renders_output_formats() {
         request(2, "tools/list", json!({})),
         convert(
             3,
-            json!({"path":"sample.rtf","layout":"document","sheet":""}),
+            json!({"path":"sample.rtf","format":"","mode":"","layout":"","range":"",
+                   "sheet":"","image_dir":"","output_path":""}),
         ),
         convert(
             4,
             json!({"path":"sample.rtf","format":"html","output_path":"sample.html",
-                   "layout":"document","extract_images":false,"image_dir":"","sheet":"1"}),
+                   "layout":"document","range":"","extract_images":false,"image_dir":"","sheet":"1"}),
         ),
         request(
             5,
@@ -563,6 +564,11 @@ fn mcp_advertises_and_renders_output_formats() {
                 "query":"second","range":"2","recursive":true,"limit":1
             },"_meta":{"progressToken":"batch-search"}}),
         ),
+        request(
+            17,
+            "tools/call",
+            json!({"name":"extract_document_range","arguments":{"path":"sample.rtf","range":""}}),
+        ),
     ] {
         writeln!(stdin, "{message}").unwrap();
     }
@@ -596,7 +602,7 @@ fn mcp_advertises_and_renders_output_formats() {
             .iter()
             .filter(|reply| reply.get("id").is_some())
             .count(),
-        16
+        17
     );
     let reply = |id: usize| replies.iter().find(|reply| reply["id"] == id).unwrap();
     let result = |id: usize| &reply(id)["result"];
@@ -626,6 +632,7 @@ fn mcp_advertises_and_renders_output_formats() {
     }
     assert_eq!(result(3)["isError"], false);
     assert!(content(3).starts_with("First page"));
+    assert!(content(3).contains("Second page"));
     // Conversion tools answer with text only, so the body is not sent twice.
     assert!(result(3).get("structuredContent").is_none());
     assert_eq!(result(4)["isError"], false);
@@ -633,6 +640,7 @@ fn mcp_advertises_and_renders_output_formats() {
     let html = fs::read_to_string(work.path("sample.html")).unwrap();
     assert!(html.starts_with("<!doctype html>"));
     assert!(html.contains("First page"));
+    assert!(html.contains("Second page"));
     assert!(html.contains("data-rdocs-layout=\"document\""));
     assert_eq!(result(5)["isError"], false);
     let document: Value = serde_json::from_str(content(5)).unwrap();
@@ -657,6 +665,7 @@ fn mcp_advertises_and_renders_output_formats() {
     assert_eq!(search["matches"][0]["block_id"], "s2-b1");
     assert!(result(9).get("structuredContent").is_none());
     assert_eq!(reply(10)["error"]["code"], -32602);
+    assert_eq!(reply(17)["error"]["code"], -32602);
     assert_eq!(result(11)["isError"], false);
     let batch: Value = serde_json::from_str(content(11)).unwrap();
     assert_eq!(batch["succeeded"], 2, "{batch}");
