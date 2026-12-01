@@ -3,7 +3,7 @@ use stdio::Progress;
 pub use stdio::{serve, serve_with_access};
 
 use crate::{
-    batch, limits, load_sheets,
+    batch, limits, load_sheets, load_sheets_with_layout,
     model::*,
     output, parallel, recover_document,
     render::{HtmlLayout, render_with_layout},
@@ -110,8 +110,8 @@ fn definitions(root: &Path, allow_outside_root: bool) -> Vec<Value> {
             });
             props["mode"] = json!({"type":"string","enum":["semantic","hybrid","layout"]});
             props["layout"] = json!({"type":"string","default":"flow","description":"Use flow or document for HTML page layout. Markdown ignores this option."});
-            props["extract_images"] = json!({"type":"boolean","description":"Save separate image files. If false, image_dir is ignored."});
-            props["include_images"] = json!({"type":"boolean","description":"Keep images embedded in HTML when exporting copies."});
+            props["extract_images"] = json!({"type":"boolean","default":false,"description":"Save separate image files and link to them in HTML. If explicitly false, image_dir is ignored."});
+            props["include_images"] = json!({"type":"boolean","default":false,"description":"Embed images in HTML. Enable both image options to embed images and save copies."});
             props["image_dir"] = json!({"type":"string","description":"Set only to export images to a specific directory. Parent must exist. Omit when extract_images is false."});
             let range_hint = if name == "extract_document_range" {
                 RANGE_HINT
@@ -427,16 +427,20 @@ impl Conversion<'_> {
         self.sheet.map(str::to_owned).into_iter().collect()
     }
 
+    fn load(&self, input: &Path, sheets: &[String]) -> Result<Document> {
+        load_sheets_with_layout(
+            input,
+            self.extract_images || self.inline_images,
+            self.format == "html",
+            self.range,
+            sheets,
+        )
+    }
+
     fn save(&self, input: &Path, out: &Path, dir: Option<&Path>, root: &Path) -> Result<Value> {
         limits::check()?;
         self.validate_output(out)?;
-        let sheets = self.sheets();
-        let document = load_sheets(
-            input,
-            dir.is_some() || self.format == "html",
-            self.range,
-            &sheets,
-        )?;
+        let document = self.load(input, &self.sheets())?;
         self.save_document(&document, out, dir, root)
     }
 
@@ -772,12 +776,12 @@ fn call(
     if let Some(out) = &out {
         conversion.validate_output(out)?;
     }
-    // Cache conversions that can reuse a document parsed without image assets.
+    // The cache stores documents parsed without image assets or visual layout.
     let sheets = conversion.sheets();
     let document = if dir.is_none() && conversion.format != "html" {
         access.cache.load(&input, conversion.range, &sheets)?
     } else {
-        Rc::new(load_sheets(&input, true, conversion.range, &sheets)?)
+        Rc::new(conversion.load(&input, &sheets)?)
     };
     if let Some(out) = out {
         return Reply::json(&conversion.save_document(

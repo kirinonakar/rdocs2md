@@ -345,7 +345,7 @@ pub fn xlsx(
     rels: &HashMap<String, String>,
     types: &HashMap<String, String>,
     range: Option<&SectionRange>,
-    images: bool,
+    preserve_layout: bool,
 ) -> Result<Document> {
     if tag(root) != "workbook" {
         return Err("invalid Excel workbook".into());
@@ -557,7 +557,7 @@ pub fn xlsx(
                     let chart = office_charts::read_with_sources(
                         pkg,
                         chart_path,
-                        images,
+                        preserve_layout,
                         &mut chart_budget,
                         |pkg, reference, numeric| {
                             chart_sources.points(

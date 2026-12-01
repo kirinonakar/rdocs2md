@@ -39,7 +39,12 @@ fn font_groups(data: &[u8]) -> Option<usize> {
     }
 }
 
-pub fn parse(data: &[u8], images: bool, path: Option<&Path>) -> Result<Document> {
+pub fn parse(
+    data: &[u8],
+    images: bool,
+    preserve_layout: bool,
+    path: Option<&Path>,
+) -> Result<Document> {
     let font_groups = font_groups(data).ok_or("expected HWP 2.00, 2.10 or 3.00 signature")?;
     // Font, width and spacing each use one byte per language group.
     let char_shape_size = 10 + 3 * font_groups;
@@ -116,7 +121,7 @@ pub fn parse(data: &[u8], images: bool, path: Option<&Path>) -> Result<Document>
         char_shape_size,
         trailing_page_breaks: font_groups == 7,
         images,
-        paper: paper.filter(|_| images),
+        paper: paper.filter(|_| preserve_layout),
         linked_dir: path
             .filter(|_| images)
             .and_then(|path| crate::output::parent(path).canonicalize().ok()),

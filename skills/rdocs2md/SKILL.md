@@ -28,7 +28,7 @@ rdocs2md "book.xlsx" --format csv --sheet "Sales" -o "sales.csv"
 | `--json PATH` | Also save the structured document as JSON. Use a directory for a batch. |
 | `--extract-images`, `--image-dir DIR` | Save separate images. `--image-dir` sets the destination and implies extraction. |
 | `--no-extract-images` | Disable separate image files and ignore `--image-dir`. |
-| `--include-images` | Keep images embedded in HTML when exporting copies. HTML embeds supported images by default. |
+| `--include-images` | Embed images in HTML. HTML omits images unless embedding or extraction is enabled. |
 | `-r` / `--recursive` | Include subdirectories when scanning folders or globs. |
 | `-j` / `--jobs N`, `--max-inflight-bytes SIZE` | Batch workers (1–64, default CPU count) and concurrent input-byte budget (default 1 GiB, `0` disables). |
 | `--timeout SECONDS` | Optional per-file PDF parsing budget. Expiration can leave partial output with warnings. `0` disables it. |

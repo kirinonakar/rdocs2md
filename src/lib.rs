@@ -14,8 +14,6 @@ pub mod output;
 mod package;
 pub mod parallel;
 mod pdf;
-#[cfg(windows)]
-mod pdf_pages;
 mod raster;
 pub mod render;
 mod rtf;
@@ -47,6 +45,17 @@ pub fn load_sheets(
     range: Option<&str>,
     sheets: &[String],
 ) -> Result<Document> {
+    load_sheets_with_layout(path, images, false, range, sheets)
+}
+
+/// Load a document with optional visual layout data for HTML rendering.
+pub fn load_sheets_with_layout(
+    path: &Path,
+    images: bool,
+    preserve_layout: bool,
+    range: Option<&str>,
+    sheets: &[String],
+) -> Result<Document> {
     limits::check_request()?;
     let range = range.map(SectionRange::parse).transpose()?;
     let mut f = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -61,11 +70,14 @@ pub fn load_sheets(
     if bytes.len() == FILE_LIMIT && f.read(&mut [0])? != 0 {
         return Err("file limit exceeded".into());
     }
-    let mut document = convert_selected(&bytes, images, range.as_ref(), sheets, Some(path))?;
-    if cfg!(windows) && images && document.format == "pdf" {
-        document.pdf_source = Some(bytes);
-    }
-    Ok(document)
+    convert_selected(
+        &bytes,
+        images,
+        preserve_layout,
+        range.as_ref(),
+        sheets,
+        Some(path),
+    )
 }
 pub fn convert(b: &[u8], images: bool) -> Result<Document> {
     convert_sheets(b, images, None, &[])
@@ -83,16 +95,13 @@ pub fn convert_sheets(
     sheets: &[String],
 ) -> Result<Document> {
     let range = range.map(SectionRange::parse).transpose()?;
-    let mut document = convert_selected(b, images, range.as_ref(), sheets, None)?;
-    if cfg!(windows) && images && document.format == "pdf" {
-        document.pdf_source = Some(b.to_vec());
-    }
-    Ok(document)
+    convert_selected(b, images, false, range.as_ref(), sheets, None)
 }
 
 fn convert_selected(
     b: &[u8],
     images: bool,
+    preserve_layout: bool,
     range: Option<&SectionRange>,
     sheets: &[String],
     path: Option<&Path>,
@@ -100,19 +109,20 @@ fn convert_selected(
     if b.len() > FILE_LIMIT {
         return Err("document input exceeds 2 GiB".into());
     }
+    let layout = images || preserve_layout;
     let mut d = if b.starts_with(b"%PDF-") {
-        pdf::parse(b, images, range)?
+        pdf::parse(b, images, layout, range)?
     } else if b.starts_with(b"{\\rtf") {
         rtf::parse(b, images, range)?
     } else if hwp3::matches(b) {
         if let Some(range) = range {
             range.validate(1)?;
         }
-        hwp3::parse(b, images, path)?
+        hwp3::parse(b, images, layout, path)?
     } else if b.starts_with(b"PK\x03\x04") {
-        office::package(b, images, range)?
+        office::package(b, images, layout, range)?
     } else if b.starts_with(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1") {
-        legacy::parse(b, images, range)?
+        legacy::parse(b, images, layout, range)?
     } else if path
         .and_then(Path::extension)
         .is_some_and(|ext| ext.eq_ignore_ascii_case("hwp"))

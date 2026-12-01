@@ -81,9 +81,6 @@ pub struct Document {
     pub warnings: Vec<String>,
     #[serde(skip)]
     pub assets: BTreeMap<String, Vec<u8>>,
-    #[serde(skip)]
-    #[doc(hidden)]
-    pub pdf_source: Option<Vec<u8>>,
 }
 impl Document {
     pub fn new(format: &str) -> Self {
@@ -187,6 +184,9 @@ pub struct Section {
     #[serde(skip)]
     #[doc(hidden)]
     pub pdf_warnings: Vec<String>,
+    #[serde(skip)]
+    #[doc(hidden)]
+    pub pdf_layout: Option<Box<crate::pdf::page::PageLayout>>,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub title: String,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -633,6 +633,9 @@ pub fn image_sources(d: &Document) -> std::collections::BTreeSet<String> {
     }
     for s in &d.sections {
         visit(&s.blocks, &mut names)
+    }
+    for layout in d.sections.iter().filter_map(|s| s.pdf_layout.as_deref()) {
+        names.extend(layout.images().map(str::to_owned));
     }
     names
 }

@@ -217,9 +217,30 @@ fn extract_raster_and_reuse_existing_result() {
 }
 
 #[test]
-fn include_images_embeds_html_pictures_and_only_saves_explicit_extractions() {
+fn html_images_require_opt_in_to_embedding_or_extraction() {
     let d = Scratch::new();
-    fs::write(d.path("pic.rtf"),br"{\rtf1{\pict 47494638396101000100800000000000ffffff21f90401000000002c00000000010001000002024401003b}}").unwrap();
+    fs::write(d.path("pic.rtf"),br"{\rtf1 Body text {\pict 47494638396101000100800000000000ffffff21f90401000000002c00000000010001000002024401003b}}").unwrap();
+    let result = d.run(&["pic.rtf", "--format", "html", "--stdout"]);
+    assert!(result.status.success(), "{:?}", result.stderr);
+    let default_html = String::from_utf8(result.stdout).unwrap();
+    assert!(default_html.contains("Body text"), "{default_html}");
+    assert!(!default_html.contains("<img"), "{default_html}");
+    assert!(!default_html.contains("data:image/"), "{default_html}");
+    assert!(!d.path("pic_images").exists());
+
+    let result = d.run(&[
+        "pic.rtf",
+        "--format",
+        "html",
+        "--no-extract-images",
+        "--image-dir",
+        "missing-parent/ignored",
+        "--stdout",
+    ]);
+    assert!(result.status.success(), "{:?}", result.stderr);
+    assert_eq!(result.stdout, default_html.as_bytes());
+    assert!(!d.path("missing-parent").exists());
+
     let result = d.run(&[
         "pic.rtf",
         "--format",
@@ -264,23 +285,64 @@ fn include_images_embeds_html_pictures_and_only_saves_explicit_extractions() {
         "{html}"
     );
     assert!(d.path("pic_images/image-1.gif").is_file());
-    let result = d.run(&["pic.rtf", "--format", "html", "--stdout"]);
-    assert!(result.status.success());
-    let inline = String::from_utf8(result.stdout).unwrap();
-    assert!(inline.contains("src=\"data:image/gif;base64,R0lGOD"));
-    assert!(!inline.contains("data-path="));
     let result = d.run(&[
         "pic.rtf",
         "--format",
         "html",
-        "--no-extract-images",
-        "--image-dir",
-        "missing-parent/ignored",
+        "--extract-images",
         "--stdout",
     ]);
     assert!(result.status.success(), "{:?}", result.stderr);
-    assert_eq!(result.stdout, inline.as_bytes());
-    assert!(!d.path("missing-parent").exists());
+    let html = String::from_utf8(result.stdout).unwrap();
+    assert!(html.contains("src=\"pic_images/image-1.gif\""), "{html}");
+    assert!(!html.contains("data:image/"), "{html}");
+}
+
+#[test]
+fn pdf_document_html_keeps_text_and_vectors_when_images_are_disabled() {
+    use lopdf::{Document, Object, Stream, dictionary};
+
+    let work = Scratch::new();
+    let mut pdf = Document::with_version("1.4");
+    let pages = pdf.new_object_id();
+    let font =
+        pdf.add_object(dictionary! {"Type"=>"Font","Subtype"=>"Type1","BaseFont"=>"Helvetica"});
+    let image = pdf.add_object(Stream::new(
+        dictionary! {"Type"=>"XObject","Subtype"=>"Image","Width"=>1,"Height"=>1,"ColorSpace"=>"DeviceRGB","BitsPerComponent"=>8},
+        vec![255, 0, 0],
+    ));
+    let content = pdf.add_object(Stream::new(
+        dictionary! {},
+        b"BT /F 12 Tf 40 110 Td (Visible text) Tj ET 30 30 200 60 re S q 10 0 0 10 30 150 cm /Im Do Q".to_vec(),
+    ));
+    let page = pdf.add_object(dictionary! {
+        "Type"=>"Page","Parent"=>pages,"Contents"=>content,
+        "MediaBox"=>vec![0.into(),0.into(),320.into(),220.into()],
+        "Resources"=>dictionary! {"Font"=>dictionary! {"F"=>font},"XObject"=>dictionary! {"Im"=>image}}
+    });
+    pdf.objects.insert(
+        pages,
+        dictionary! {"Type"=>"Pages","Kids"=>vec![Object::Reference(page)],"Count"=>1}.into(),
+    );
+    let catalog = pdf.add_object(dictionary! {"Type"=>"Catalog","Pages"=>pages});
+    pdf.trailer.set("Root", catalog);
+    pdf.save(work.path("pic.pdf")).unwrap();
+
+    let args = [
+        "pic.pdf", "--format", "html", "--layout", "document", "--stdout",
+    ];
+    let result = work.run(&args);
+    assert!(result.status.success(), "{:?}", result.stderr);
+    let html = String::from_utf8(result.stdout).unwrap();
+    assert!(html.contains("<svg class=\"pdf-canvas\""));
+    assert!(html.contains(">Visible text</text>"), "{html}");
+    assert!(html.contains("stroke=\"#000000\""), "{html}");
+    assert!(!html.contains("<image") && !html.contains("data:image/"));
+
+    let result = work.run(&[args.as_slice(), &["--include-images"]].concat());
+    assert!(result.status.success(), "{:?}", result.stderr);
+    let html = String::from_utf8(result.stdout).unwrap();
+    assert!(html.contains("<image") && html.contains("data:image/png;base64,"));
 }
 
 #[test]
@@ -467,7 +529,7 @@ fn mcp_advertises_and_renders_output_formats() {
     fs::create_dir_all(work.path("docs/sub")).unwrap();
     fs::copy(work.path("sample.rtf"), work.path("docs/sub/copy.rtf")).unwrap();
     fs::write(work.path("docs/broken.rtf"), "corrupt").unwrap();
-    fs::write(work.path("pic.rtf"), br"{\rtf1{\pict 47494638396101000100800000000000ffffff21f90401000000002c00000000010001000002024401003b}}").unwrap();
+    fs::write(work.path("pic.rtf"), br"{\rtf1 Body text {\pict 47494638396101000100800000000000ffffff21f90401000000002c00000000010001000002024401003b}}").unwrap();
     let mut server = Command::new(env!("CARGO_BIN_EXE_rdocs2md"))
         .current_dir(&work.0)
         .arg("mcp")
@@ -569,6 +631,22 @@ fn mcp_advertises_and_renders_output_formats() {
             "tools/call",
             json!({"name":"extract_document_range","arguments":{"path":"sample.rtf","range":""}}),
         ),
+        convert(18, json!({"path":"pic.rtf","format":"html"})),
+        request(
+            19,
+            "tools/call",
+            json!({"name":"extract_document_range","arguments":{
+                "path":"pic.rtf","range":"1","format":"html","extract_images":false,"include_images":false
+            }}),
+        ),
+        request(
+            20,
+            "tools/call",
+            json!({"name":"convert_documents","arguments":{
+                "paths":["pic.rtf"],"output_dir":"text-batch","format":"html","layout":"document",
+                "extract_images":false,"include_images":false,"image_dir":"missing-parent/ignored"
+            }}),
+        ),
     ] {
         writeln!(stdin, "{message}").unwrap();
     }
@@ -602,7 +680,7 @@ fn mcp_advertises_and_renders_output_formats() {
             .iter()
             .filter(|reply| reply.get("id").is_some())
             .count(),
-        17
+        20
     );
     let reply = |id: usize| replies.iter().find(|reply| reply["id"] == id).unwrap();
     let result = |id: usize| &reply(id)["result"];
@@ -614,6 +692,8 @@ fn mcp_advertises_and_renders_output_formats() {
             "convert_document" | "extract_document_range" | "convert_documents" => {
                 assert_eq!(format["enum"], json!(["md", "html", "json", "csv"]));
                 assert_eq!(format["default"], "md");
+                assert_eq!(schema["properties"]["extract_images"]["default"], false);
+                assert_eq!(schema["properties"]["include_images"]["default"], false);
                 assert!(
                     !schema["required"]
                         .as_array()
@@ -689,10 +769,23 @@ fn mcp_advertises_and_renders_output_formats() {
     }
     assert!(!work.path("pic_images").exists());
     assert!(!work.path("html-batch/pic_images").exists());
+    assert!(!work.path("text-batch/pic_images").exists());
     assert!(!work.path("missing-parent").exists());
     assert!(content(15).contains("src=\"data:image/gif;base64,R0lGOD"));
     assert!(content(15).contains("data-path=\"saved-images/image-1.gif\""));
     assert!(work.path("saved-images/image-1.gif").is_file());
+    for id in 18..=20 {
+        assert_eq!(result(id)["isError"], false, "{}", content(id));
+    }
+    let text_batch = fs::read_to_string(work.path("text-batch/pic.html")).unwrap();
+    assert!(text_batch.contains("data-rdocs-layout=\"document\""));
+    for html in [content(18), content(19), &text_batch] {
+        assert!(html.contains("Body text"), "{html}");
+        assert!(
+            !html.contains("<img") && !html.contains("data:image/"),
+            "{html}"
+        );
+    }
     let batch_search: Value = serde_json::from_str(content(16)).unwrap();
     assert_eq!(batch_search["succeeded"], 2);
     assert_eq!(batch_search["failed"], 2);

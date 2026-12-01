@@ -238,7 +238,7 @@ fn pdf_with_pages(contents: &[&str]) -> Vec<u8> {
 }
 
 #[test]
-fn pdf_hwp_math_preserves_root_extent_and_nested_fraction_scripts() {
+fn pdf_hwp_math_preserves_formula_geometry_and_separate_lines() {
     use lopdf::{Document as Pdf, Stream, dictionary};
     let input = pdf_with_pages(&[r"
 BT /F 12 Tf 1 0 0 1 70 176 Tm (1.) Tj
@@ -255,6 +255,14 @@ BT /F 12 Tf 1 0 0 1 70 176 Tm (1.) Tj
 121 100 30 0.42 re f
 BT /M 1 Tf 11 0 0 11 133 107 Tm <012D> Tj
 11 0 0 11 133 91 Tm <012E> Tj ET
+BT /F 11 Tf 1 0 0 1 57 70 Tm (Distance is) Tj
+/M 1 Tf 11 0 0 11 115 70 Tm <012D0131> Tj
+/F 11 Tf 1 0 0 1 128 70 Tm (units.) Tj
+1 0 0 1 78 49 Tm (Given) Tj
+/M 1 Tf 30 0 0 11 112 52.8 Tm <0166> Tj
+11 0 0 11 112 49.6 Tm <00F900FE> Tj
+/F 11 Tf 1 0 0 1 131 49 Tm (below.) Tj ET
+BT /N 11 Tf 1 0 0 1 78 25 Tm <033A033A> Tj ET
 "]);
     let mut pdf = Pdf::load_mem(&input).unwrap();
     let cmap = pdf.add_object(Stream::new(
@@ -266,12 +274,16 @@ BT /M 1 Tf 11 0 0 11 133 107 Tm <012D> Tj
 /CMapType 2 def
 1 begincodespacerange <0000> <FFFF> endcodespacerange
 4 beginbfrange
-<012D> <0130> <E034>
+<012D> <0131> <E034>
 <0155> <0155> <E05C>
 <0166> <0166> <E06D>
 <013F> <013F> <E046>
 endbfrange
-1 beginbfchar <00B9> <00D7> endbfchar
+3 beginbfchar
+<00B9> <00D7>
+<00F9> <E000>
+<00FE> <E005>
+endbfchar
 endcmap CMapName currentdict /CMap defineresource pop end end"
             .to_vec(),
     ));
@@ -281,6 +293,23 @@ endcmap CMapName currentdict /CMap defineresource pop end end"
     });
     let math = pdf.add_object(dictionary! {
         "Type"=>"Font", "Subtype"=>"Type0", "BaseFont"=>"HyhwpEQ",
+        "Encoding"=>"Identity-H", "DescendantFonts"=>vec![lopdf::Object::Reference(cid)],
+        "ToUnicode"=>cmap
+    });
+    let cmap = pdf.add_object(Stream::new(
+        dictionary! {},
+        br"/CIDInit /ProcSet findresource begin
+12 dict begin begincmap
+/CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> def
+/CMapName /TestText def
+/CMapType 2 def
+1 begincodespacerange <0331> <0B20> endcodespacerange
+1 beginbfchar <033A> <25CB> endbfchar
+endcmap CMapName currentdict /CMap defineresource pop end end"
+            .to_vec(),
+    ));
+    let text = pdf.add_object(dictionary! {
+        "Type"=>"Font", "Subtype"=>"Type0", "BaseFont"=>"Batang",
         "Encoding"=>"Identity-H", "DescendantFonts"=>vec![lopdf::Object::Reference(cid)],
         "ToUnicode"=>cmap
     });
@@ -299,6 +328,7 @@ endcmap CMapName currentdict /CMap defineresource pop end end"
         .as_dict_mut()
         .unwrap();
     fonts.set("M", math);
+    fonts.set("N", text);
     let mut bytes = Vec::new();
     pdf.save_to(&mut bytes).unwrap();
     let doc = convert(&bytes, false).unwrap();
@@ -308,17 +338,23 @@ endcmap CMapName currentdict /CMap defineresource pop end end"
         "{markdown}"
     );
     assert!(markdown.contains(r"$\frac{1}{2}$"), "{markdown}");
+    assert!(markdown.contains("Distance is $15$ units."), "{markdown}");
+    assert!(markdown.contains("○○"), "{markdown}");
+    assert!(
+        markdown.contains(r"Given $\overline{AF}$ below."),
+        "{markdown}"
+    );
     let html = render(&doc, "html", "hybrid", &Properties::new()).unwrap();
     assert!(html.contains("<mroot>") && html.contains("<msup>"));
     assert_eq!(html.matches("<mfrac>").count(), 2);
+    assert!(html.contains("<mover accent=\"true\"><mrow><mi>A</mi><mi>F</mi>"));
 }
 
-#[cfg(windows)]
 #[test]
-fn pdf_document_html_embeds_only_selected_source_pages() {
+fn pdf_document_html_preserves_selected_text_and_paths_without_page_images() {
     let bytes = pdf_with_pages(&[
         "BT /F 12 Tf 1 0 0 1 40 110 Tm (Unselected page) Tj ET",
-        "BT /F 12 Tf 1 0 0 1 40 110 Tm (Selected page) Tj ET 30 30 200 60 re S",
+        "q 30 30 200 100 re W n BT /F 12 Tf 1 0 0 1 40 110 Tm (Selected <page>) Tj ET 30 30 200 60 re S Q",
     ]);
     let doc = convert_range(&bytes, true, Some("2")).unwrap();
     let html = render_with_layout(
@@ -329,10 +365,15 @@ fn pdf_document_html_embeds_only_selected_source_pages() {
         &Properties::new(),
     )
     .unwrap();
-    assert_eq!(html.matches("data:image/png;base64,iVBOR").count(), 1);
-    assert!(html.contains("alt=\"PDF page 2\""));
-    assert!(html.contains("<summary>Page text</summary>"));
-    assert!(html.contains("Selected page"));
+    assert_eq!(html.matches("<svg class=\"pdf-canvas\"").count(), 1);
+    assert!(html.contains("aria-label=\"Page 2\""));
+    assert!(html.contains(
+        "<text transform=\"matrix(1.00000 0.00000 -0.00000 -1.00000 40.0000 110.0000)\""
+    ));
+    assert!(html.contains(">Selected &lt;page&gt;</text>"));
+    assert!(html.contains("<clipPath id=\"pdf-2-clip-0\""));
+    assert!(html.contains("stroke=\"#000000\""));
+    assert!(!html.contains("<img") && !html.contains("<image") && !html.contains("data:image/"));
     assert!(!html.contains("Unselected page"));
 }
 
@@ -2262,6 +2303,23 @@ fn pdf_raster_images_are_exported_as_png() {
     assert_eq!(&png[16..20], &[0, 0, 0, 2], "width");
     assert_eq!(png[24], 8, "bit depth");
     assert_eq!(png[25], 2, "colour type");
+    let html = render_with_layout(
+        &d,
+        "html",
+        "hybrid",
+        HtmlLayout::Document,
+        &Properties::new(),
+    )
+    .unwrap();
+    assert_eq!(html.matches("data:image/png;base64,").count(), 1);
+    assert!(html.contains("<image width=\"1\" height=\"1\""));
+    assert!(
+        html.contains("transform=\"matrix(10.00000 0.00000 -0.00000 -10.00000 30.0000 160.0000)\"")
+    );
+    let path = Properties::from([(d.assets.keys().next().unwrap().clone(), "figure.png".into())]);
+    let html = render_with_layout(&d, "html", "hybrid", HtmlLayout::Document, &path).unwrap();
+    assert!(html.contains("href=\"figure.png\""));
+    assert!(!html.contains("data:image/"));
 }
 
 /// Pixels of the filter-0, 8-bit RGB PNG files the converter writes.

@@ -2502,6 +2502,18 @@ fn math_zones(pieces: &mut Vec<Fragment>) {
             {
                 continue;
             }
+            // On tightly spaced lines, an overline can sit just below an
+            // unrelated inline expression aligned with the preceding prose.
+            if left.is_rule()
+                && !right.is_rule()
+                && right.y - left.rule_y() >= right.size * 0.8
+                && prose.iter().any(|f| {
+                    (f.y - right.y).abs() <= right.size * 0.22
+                        && (f.x - right.end).max(right.x - f.end).abs() <= right.size * 1.15
+                })
+            {
+                continue;
+            }
             let inner_left = left.end.min(right.end);
             let inner_right = left.x.max(right.x);
             if inner_right > inner_left + 0.5

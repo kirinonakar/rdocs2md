@@ -314,7 +314,7 @@ fn safe_link(link: &str) -> bool {
             || link.starts_with("mailto:")
             || (!link.contains(':') && !link.starts_with('/')))
 }
-fn uri(s: &str) -> String {
+pub(crate) fn uri(s: &str) -> String {
     s.replace(' ', "%20")
         .replace('(', "%28")
         .replace(')', "%29")
@@ -1812,29 +1812,24 @@ pub fn render(doc: &Document, format: &str, mode: &str, links: &Properties) -> R
     render_with_layout(doc, format, mode, HtmlLayout::Flow, links)
 }
 
-#[cfg(windows)]
-fn pdf_document_html(doc: &Document, pages: &crate::pdf_pages::PdfPages) -> Result<String> {
+fn pdf_document_html(doc: &Document, links: &Properties) -> Result<String> {
     let mut out = String::from(concat!(
         "<!doctype html>\n<html>\n<head>\n<meta charset=\"utf-8\">\n",
         "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n",
         "<title>PDF</title>\n<style>\n",
         "body { margin: 0; background: #e9e9e9; color: #171717; }\n",
-        ".pdf-page { margin: 1rem auto; max-width: 100%; }\n",
-        ".pdf-preview { display: block; width: 100%; height: auto; background: white; }\n",
-        ".pdf-text { box-sizing: border-box; background: white; padding: .65rem 1rem; font: 1rem/1.55 system-ui, sans-serif; overflow-wrap: anywhere; }\n",
-        ".pdf-text summary { cursor: pointer; }\n",
-        ".pdf-text table { border-collapse: collapse; }\n",
-        ".pdf-text :is(th,td) { border: 1px solid #999; padding: .25em .5em; }\n",
+        ".pdf-page { margin: 1rem auto; max-width: 100%; background: white; }\n",
+        ".pdf-canvas { display: block; width: 100%; height: auto; overflow: hidden; }\n",
+        ".pdf-canvas text { white-space: pre; user-select: text; }\n",
+        ".pdf-page > :is(p,table) { margin-inline: 1rem; }\n",
         "@media print { body { background: white; } .pdf-page { margin: 0; break-inside: avoid; } ",
-        ".pdf-page + .pdf-page { break-before: page; } .pdf-preview { height: calc(var(--pdf-height) - 1px); object-fit: contain; } ",
-        ".pdf-preview + .pdf-text { display: none; } }\n",
+        ".pdf-page + .pdf-page { break-before: page; } .pdf-canvas { max-height: calc(var(--pdf-height) - 1px); } }\n",
     ));
     let css_end = out.len();
     let mut page_rules = String::new();
     out.push_str(
         "</style>\n</head>\n<body>\n<main data-rdocs-layout=\"document\" data-format=\"pdf\">\n",
     );
-    let links = Properties::new();
     for (i, section) in doc.sections.iter().enumerate() {
         crate::limits::check_request()?;
         let page = section.index.unwrap_or(i + 1);
@@ -1842,12 +1837,8 @@ fn pdf_document_html(doc: &Document, pages: &crate::pdf_pages::PdfPages) -> Resu
             writeln!(out, "<!-- page {page} skipped -->")?;
             continue;
         }
-        let has_preview = if let Ok(([width, height], bytes)) = pages.render(page) {
-            if out.len().saturating_add(bytes.len().div_ceil(3) * 4) > EXPANSION_LIMIT {
-                return Err(
-                    "PDF page previews exceed the HTML output limit; select fewer pages".into(),
-                );
-            }
+        if let Some(layout) = &section.pdf_layout {
+            let (_, [width, height]) = layout.sizes();
             writeln!(
                 page_rules,
                 "@page pdf{page} {{ size: {width:.3}pt {height:.3}pt; margin: 0; }}"
@@ -1856,43 +1847,21 @@ fn pdf_document_html(doc: &Document, pages: &crate::pdf_pages::PdfPages) -> Resu
                 out,
                 "<section class=\"pdf-page\" aria-label=\"Page {page}\" style=\"page:pdf{page};width:{width:.3}pt;--pdf-height:{height:.3}pt\">"
             )?;
-            writeln!(
-                out,
-                "<img class=\"pdf-preview\" loading=\"lazy\" width=\"{:.0}\" height=\"{:.0}\" alt=\"PDF page {page}\" src=\"data:image/png;base64,{}\">",
-                width * 4. / 3.,
-                height * 4. / 3.,
-                output::base64(&bytes)
-            )?;
-            true
+            layout.render(&mut out, page, links)?;
         } else {
             writeln!(
                 out,
                 "<section class=\"pdf-page\" aria-label=\"Page {page}\" style=\"width:52rem\">"
             )?;
-            false
-        };
-        if !section.blocks.is_empty() || !has_preview {
-            let (state, label) = if has_preview {
-                ("", "Page text")
-            } else {
-                (" open", "Page preview unavailable. Extracted text")
-            };
-            writeln!(
-                out,
-                "<details class=\"pdf-text\"{state}><summary>{label}</summary>"
-            )?;
             for block in &section.blocks {
                 match block {
-                    Block::Paragraph { runs: items, .. }
-                        if items.iter().any(|r| !r.text.trim().is_empty()) =>
-                    {
-                        writeln!(out, "<p>{}</p>", runs(items, None, &links, false))?;
+                    Block::Paragraph { runs: items, .. } => {
+                        writeln!(out, "<p>{}</p>", runs(items, None, links, false))?;
                     }
-                    Block::Table { rows } => html_table(&mut out, rows, &links, TableStyle::Html)?,
+                    Block::Table { rows } => html_table(&mut out, rows, links, TableStyle::Html)?,
                     _ => {}
                 }
             }
-            out.push_str("</details>\n");
         }
         out.push_str("</section>\n");
         if out.len() + page_rules.len() > EXPANSION_LIMIT {
@@ -1928,13 +1897,6 @@ pub fn render_with_layout(
     if !html && format != "md" {
         return Err("format must be md, html, json or csv".into());
     }
-    #[cfg(windows)]
-    if layout == HtmlLayout::Document
-        && let Some(source) = &doc.pdf_source
-        && let Ok(pages) = crate::pdf_pages::PdfPages::open(source)
-    {
-        return pdf_document_html(doc, &pages);
-    }
     let markdown_structure = !html && !matches!(doc.format.as_str(), "xls" | "xlsx" | "ods");
     let headings = if markdown_structure {
         structure::Headings::infer(
@@ -1951,6 +1913,14 @@ pub fn render_with_layout(
     } else {
         links
     };
+    if layout == HtmlLayout::Document
+        && doc
+            .sections
+            .iter()
+            .any(|section| section.pdf_layout.is_some())
+    {
+        return pdf_document_html(doc, links);
+    }
     let mut out = String::new();
     let mut document_pages = DocumentPages {
         enabled: layout == HtmlLayout::Document,

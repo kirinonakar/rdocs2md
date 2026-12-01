@@ -28,6 +28,7 @@ impl Matrix {
 }
 mod layout;
 mod math;
+pub(crate) mod page;
 use layout::{Fragment, HorizontalRule, VerticalRule, approximate_width, layout};
 
 const PDF_RULE_LIMIT: usize = 4096;
@@ -355,10 +356,27 @@ fn hyhwp_eq_cid(cid: u16) -> Option<char> {
     hyhwp_eq_unicode(char::from_u32(0xe000 + offset)?)
 }
 
+fn decode_identity_text(encoding: &lopdf::Encoding<'_>, bytes: &[u8]) -> Option<String> {
+    let lopdf::Encoding::UnicodeMapEncoding(map) = encoding else {
+        return None;
+    };
+    // Identity-H has fixed two-byte codes. Some exporters write a numeric
+    // min/max codespace range whose per-byte bounds exclude mapped CIDs.
+    let (codes, remainder) = bytes.as_chunks::<2>();
+    let utf16: Vec<_> = codes
+        .iter()
+        .flat_map(|code| map.get_or_replacement_char(u16::from_be_bytes(*code).into(), 2))
+        .chain((!remainder.is_empty()).then_some(0xfffd))
+        .collect();
+    Some(String::from_utf16_lossy(&utf16))
+}
+
 fn decode_hyhwp_eq(encoding: &lopdf::Encoding<'_>, bytes: &[u8]) -> String {
     let mut text = String::new();
     for code in bytes.as_chunks::<2>().0 {
-        let decoded = Pdf::decode_text(encoding, code).unwrap_or_else(|_| "�".into());
+        let decoded = decode_identity_text(encoding, code)
+            .or_else(|| Pdf::decode_text(encoding, code).ok())
+            .unwrap_or_else(|| "�".into());
         if decoded.contains('�')
             && let Some(cid) = code
                 .first()
@@ -834,9 +852,10 @@ fn resource_dict<'a>(
     dictionary(pdf, resources?.get(key).ok()?)
 }
 
-fn page_box(pdf: &Pdf, mut id: lopdf::ObjectId) -> Option<[f32; 4]> {
+fn page_frame(pdf: &Pdf, mut id: lopdf::ObjectId) -> (Option<[f32; 4]>, i64) {
     let mut media = None;
     let mut crop = None;
+    let mut rotation = None;
     for _ in 0..128 {
         let Ok(dict) = pdf.get_dictionary(id) else {
             break;
@@ -859,7 +878,12 @@ fn page_box(pdf: &Pdf, mut id: lopdf::ObjectId) -> Option<[f32; 4]> {
         };
         media = media.or_else(|| bounds(b"MediaBox"));
         crop = crop.or_else(|| bounds(b"CropBox"));
-        if media.is_some() && crop.is_some() {
+        rotation = rotation.or_else(|| {
+            resolve_object(pdf, dict.get(b"Rotate").ok()?)?
+                .as_i64()
+                .ok()
+        });
+        if media.is_some() && crop.is_some() && rotation.is_some() {
             break;
         }
         let Ok(parent) = dict.get(b"Parent").and_then(Object::as_reference) else {
@@ -867,18 +891,20 @@ fn page_box(pdf: &Pdf, mut id: lopdf::ObjectId) -> Option<[f32; 4]> {
         };
         id = parent;
     }
-    match (media, crop) {
+    let bounds = match (media, crop) {
         (Some([l, b, r, t]), Some([cl, cb, cr, ct])) => {
             Some([l.max(cl), b.max(cb), r.min(cr), t.min(ct)])
         }
         (media, crop) => media.or(crop),
-    }
+    };
+    (bounds, rotation.unwrap_or(0))
 }
 
 #[derive(Clone, Copy, Default)]
 struct TextPaint {
     fill_white: bool,
     stroke_white: bool,
+    fill: [u8; 3],
     mode: i64,
 }
 
@@ -905,6 +931,7 @@ struct PageReader<'a> {
     bounds: Option<[f32; 4]>,
     user_unit: f64,
     has_images: bool,
+    drawing: Option<page::PageLayout>,
 }
 impl PageReader<'_> {
     fn content(
@@ -914,6 +941,7 @@ impl PageReader<'_> {
         mut ctm: Matrix,
         mut stroke: Stroke,
         mut paint: TextPaint,
+        mut clip: Option<usize>,
     ) -> Result<()> {
         if crate::limits::expired() {
             return Err("time limit exceeded".into());
@@ -956,6 +984,7 @@ impl PageReader<'_> {
         let mut path_vertical_rules = Vec::new();
         let mut path_shape = Vec::new();
         let mut path_shapes = Vec::<Vec<(f32, f32)>>::new();
+        let mut drawing_path = page::Path::default();
         let mut marked_spans = Vec::new();
 
         let mut moved = true;
@@ -970,6 +999,7 @@ impl PageReader<'_> {
                     .ok_or("PDF operand missing")
                     .and_then(|v| v.as_float().map_err(|_| "invalid PDF numeric operand"))
             };
+            let component = |i| num(i).ok().map(|v| (255. * v.clamp(0., 1.)).round() as u8);
             match op.operator.as_str() {
                 "BMC" => marked_spans.push(false),
                 "BDC" => marked_spans.push(
@@ -986,15 +1016,16 @@ impl PageReader<'_> {
                     if stack.len() > 128 {
                         return Err("PDF graphics state depth exceeded".into());
                     }
-                    stack.push((ctm, font.clone(), state, stroke, paint))
+                    stack.push((ctm, font.clone(), state, stroke, paint, clip))
                 }
                 "Q" => {
-                    if let Some((m, f, s, line_style, text_paint)) = stack.pop() {
+                    if let Some((m, f, s, line_style, text_paint, restored_clip)) = stack.pop() {
                         ctm = m;
                         font = f;
                         state = s;
                         stroke = line_style;
                         paint = text_paint;
+                        clip = restored_clip;
                         moved = true;
                     }
                 }
@@ -1017,7 +1048,6 @@ impl PageReader<'_> {
                     }
                 }
                 "G" | "RG" => {
-                    let component = |i| num(i).ok().map(|v| (255. * v.clamp(0., 1.)).round() as u8);
                     if let Some(r) = component(0) {
                         stroke.color = if op.operator == "G" {
                             [r; 3]
@@ -1036,9 +1066,31 @@ impl PageReader<'_> {
                 "g" | "rg" => {
                     let count = if op.operator == "g" { 1 } else { 3 };
                     paint.fill_white = (0..count).all(|i| num(i).is_ok_and(|v| v >= 1.));
+                    if count == 1
+                        && let Some(gray) = component(0)
+                    {
+                        paint.fill = [gray; 3];
+                    } else if let (Some(r), Some(g), Some(b)) =
+                        (component(0), component(1), component(2))
+                    {
+                        paint.fill = [r, g, b];
+                    }
                 }
-                "k" => paint.fill_white = (0..4).all(|i| num(i).is_ok_and(|v| v <= 0.)),
-                "K" => paint.stroke_white = (0..4).all(|i| num(i).is_ok_and(|v| v <= 0.)),
+                "k" | "K" => {
+                    let white = (0..4).all(|i| num(i).is_ok_and(|v| v <= 0.));
+                    let ink = (0..4).map(component).collect::<Option<Vec<_>>>();
+                    if op.operator == "k" {
+                        paint.fill_white = white;
+                        if let Some(ink) = ink {
+                            paint.fill = to_rgb(ColorModel::Cmyk, &ink);
+                        }
+                    } else {
+                        paint.stroke_white = white;
+                        if let Some(ink) = ink {
+                            stroke.color = to_rgb(ColorModel::Cmyk, &ink);
+                        }
+                    }
+                }
                 "cs" | "sc" | "scn" => paint.fill_white = false,
                 "CS" | "SC" | "SCN" => paint.stroke_white = false,
                 "Tr" => {
@@ -1057,6 +1109,11 @@ impl PageReader<'_> {
                 }
                 "m" | "l" => {
                     let next = num(0).ok().zip(num(1).ok()).map(|(x, y)| ctm.point(x, y));
+                    if self.drawing.is_some()
+                        && let Some(point) = next
+                    {
+                        drawing_path.point(&op.operator, point);
+                    }
                     if op.operator == "m" {
                         finish_path_shape(&mut path_shape, &mut path_shapes);
                     }
@@ -1084,6 +1141,7 @@ impl PageReader<'_> {
                     path_point = next;
                 }
                 "h" => {
+                    drawing_path.close();
                     finish_path_shape(&mut path_shape, &mut path_shapes);
                     path_point = None;
                 }
@@ -1092,20 +1150,46 @@ impl PageReader<'_> {
                     if let (Ok(x), Ok(y), Ok(w), Ok(h)) = (num(0), num(1), num(2), num(3))
                         && path_shapes.len() < PDF_RULE_LIMIT
                     {
-                        path_shapes.push(vec![
+                        let corners = [
                             ctm.point(x, y),
                             ctm.point(x + w, y),
                             ctm.point(x + w, y + h),
                             ctm.point(x, y + h),
-                        ]);
+                        ];
+                        if self.drawing.is_some() {
+                            drawing_path.rect(corners);
+                        }
+                        path_shapes.push(corners.into());
                     }
                     path_point = None;
                 }
                 "c" | "v" | "y" => {
+                    if self.drawing.is_some() {
+                        let coords = (0..args.len().min(6) / 2)
+                            .map(|i| Some(ctm.point(num(i * 2).ok()?, num(i * 2 + 1).ok()?)))
+                            .collect::<Option<Vec<_>>>();
+                        if let Some(points) = coords {
+                            drawing_path.curve(&points, &op.operator);
+                        }
+                    }
                     finish_path_shape(&mut path_shape, &mut path_shapes);
                     path_point = None;
                 }
                 "S" | "s" | "B" | "B*" | "b" | "b*" => {
+                    if let Some(drawing) = &mut self.drawing {
+                        let scale = (ctm.0[0].hypot(ctm.0[1]) * ctm.0[2].hypot(ctm.0[3])).sqrt();
+                        let style = Stroke {
+                            width: stroke.width * scale,
+                            ..stroke
+                        };
+                        drawing.finish_path(
+                            std::mem::take(&mut drawing_path),
+                            &mut clip,
+                            &op.operator,
+                            paint.fill,
+                            style,
+                        );
+                    }
                     finish_path_shape(&mut path_shape, &mut path_shapes);
                     filled_path_rules(&path_shapes, stroke, &mut self.rules, &mut self.verticals);
                     path_shapes.clear();
@@ -1140,6 +1224,15 @@ impl PageReader<'_> {
                     path_point = None;
                 }
                 "f" | "F" | "f*" => {
+                    if let Some(drawing) = &mut self.drawing {
+                        drawing.finish_path(
+                            std::mem::take(&mut drawing_path),
+                            &mut clip,
+                            &op.operator,
+                            paint.fill,
+                            stroke,
+                        );
+                    }
                     finish_path_shape(&mut path_shape, &mut path_shapes);
                     filled_path_rules(&path_shapes, stroke, &mut self.rules, &mut self.verticals);
                     path_shapes.clear();
@@ -1148,12 +1241,22 @@ impl PageReader<'_> {
                     path_point = None;
                 }
                 "n" => {
+                    if let Some(drawing) = &mut self.drawing {
+                        drawing.finish_path(
+                            std::mem::take(&mut drawing_path),
+                            &mut clip,
+                            &op.operator,
+                            paint.fill,
+                            stroke,
+                        );
+                    }
                     path_rules.clear();
                     path_vertical_rules.clear();
                     path_shapes.clear();
                     path_shape.clear();
                     path_point = None;
                 }
+                "W" | "W*" if self.drawing.is_some() => drawing_path.clip(op.operator == "W*"),
                 "BT" => {
                     line = Matrix::ID;
                     position = line;
@@ -1200,11 +1303,15 @@ impl PageReader<'_> {
                             .warn("Text using an unmapped PDF font was skipped.");
                         continue;
                     };
-                    let base = fonts
+                    let font_name = fonts
                         .get(&font)
                         .and_then(|f| f.get(b"BaseFont").ok())
-                        .and_then(|n| n.as_name().ok())
-                        .map(|n| String::from_utf8_lossy(n).into_owned());
+                        .and_then(|n| n.as_name().ok());
+                    let base = font_name.map(|n| String::from_utf8_lossy(n).into_owned());
+                    let page_font = self
+                        .drawing
+                        .as_ref()
+                        .map(|_| page::Font::new(font_name.unwrap_or_default()));
                     let hyhwp_eq = base
                         .as_deref()
                         .is_some_and(|name| name.to_ascii_lowercase().contains("hyhwpeq"));
@@ -1235,6 +1342,11 @@ impl PageReader<'_> {
                             let decoded = if let Some(e) = enc.get(&font) {
                                 if hyhwp_eq {
                                     decode_hyhwp_eq(e, b)
+                                } else if let Some(text) = (code_width == 2)
+                                    .then(|| decode_identity_text(e, b))
+                                    .flatten()
+                                {
+                                    text
                                 } else {
                                     match Pdf::decode_text(e, b) {
                                         Ok(text) => text,
@@ -1368,6 +1480,21 @@ impl PageReader<'_> {
                         }
                         if matches!(paint.mode, 3 | 7) {
                             run.visibility_flags.push(VisibilityFlag::HiddenText);
+                        } else if let (Some(drawing), Some(font)) = (&mut self.drawing, page_font) {
+                            let color = if matches!(paint.mode, 1 | 5) {
+                                stroke.color
+                            } else {
+                                paint.fill
+                            };
+                            drawing.add_text(
+                                clip,
+                                &run.text,
+                                basis.shift(start, state.rise),
+                                state.size.abs(),
+                                end - start,
+                                font,
+                                color,
+                            );
                         }
                         if !moved
                             && !separate_glyphs
@@ -1421,7 +1548,14 @@ impl PageReader<'_> {
                                     .or(resources);
                                 let content = stream.get_plain_content_with_limit(PART_LIMIT)?;
                                 self.active.push(id);
-                                self.content(&content, r, ctm.concat(transform), stroke, paint)?;
+                                self.content(
+                                    &content,
+                                    r,
+                                    ctm.concat(transform),
+                                    stroke,
+                                    paint,
+                                    clip,
+                                )?;
                                 self.active.pop();
                                 moved = true;
                             }
@@ -1438,6 +1572,11 @@ impl PageReader<'_> {
                                     } else {
                                         self.doc.warn("PDF images that could not be decoded as a standalone raster (for example JPX or JBIG2) were skipped.");
                                     }
+                                }
+                                if let Some(drawing) = &mut self.drawing
+                                    && self.doc.assets.contains_key(&name)
+                                {
+                                    drawing.add_image(clip, &name, ctm);
                                 }
                                 let (x, y) = ctm.point(0., 0.);
                                 self.fragments.push(Fragment {
@@ -1481,7 +1620,12 @@ impl PageReader<'_> {
         Ok(())
     }
 }
-pub fn parse(data: &[u8], images: bool, range: Option<&SectionRange>) -> Result<Document> {
+pub fn parse(
+    data: &[u8],
+    images: bool,
+    preserve_layout: bool,
+    range: Option<&SectionRange>,
+) -> Result<Document> {
     let mut pdf =
         Pdf::load_mem_with_options(data, LoadOptions::with_max_decompressed_size(PART_LIMIT))?;
     crate::limits::check_request()?;
@@ -1536,7 +1680,15 @@ pub fn parse(data: &[u8], images: bool, range: Option<&SectionRange>) -> Result<
         // One malformed page or operator must not discard the whole document:
         // keep whatever was extracted and report the failure as a warning.
         let document_warnings = std::mem::take(&mut doc.warnings);
-        if let Err(e) = read_page(&pdf, &mut doc, &mut total, id, images, &mut sec) {
+        if let Err(e) = read_page(
+            &pdf,
+            &mut doc,
+            &mut total,
+            id,
+            images,
+            preserve_layout,
+            &mut sec,
+        ) {
             doc.warn(&format!(
                 "PDF page {} could not be read completely, so its extracted text may be missing or partial.",
                 idx + 1
@@ -1589,11 +1741,20 @@ fn read_page(
     total: &mut usize,
     id: lopdf::ObjectId,
     images: bool,
+    preserve_layout: bool,
     sec: &mut Section,
 ) -> Result<()> {
     let bytes = pdf.get_page_content_with_limit(id, PART_LIMIT)?;
     let (direct, ids) = pdf.get_page_resources(id)?;
     let resources = direct.or_else(|| ids.first().and_then(|id| pdf.get_dictionary(*id).ok()));
+    let (bounds, rotation) = page_frame(pdf, id);
+    let user_unit = pdf
+        .get_dictionary(id)
+        .ok()
+        .and_then(|d| resolve_object(pdf, d.get(b"UserUnit").ok()?))
+        .and_then(|v| v.as_float().ok())
+        .filter(|v| v.is_finite() && *v > 0.)
+        .map_or(1., f64::from);
     let mut reader = PageReader {
         pdf,
         doc,
@@ -1603,15 +1764,12 @@ fn read_page(
         rules: Vec::new(),
         verticals: Vec::new(),
         active: Vec::new(),
-        bounds: page_box(pdf, id),
-        user_unit: pdf
-            .get_dictionary(id)
-            .ok()
-            .and_then(|d| resolve_object(pdf, d.get(b"UserUnit").ok()?))
-            .and_then(|v| v.as_float().ok())
-            .filter(|v| v.is_finite() && *v > 0.)
-            .map_or(1., f64::from),
+        bounds,
+        user_unit,
         has_images: false,
+        drawing: bounds
+            .filter(|_| preserve_layout)
+            .and_then(|bounds| page::PageLayout::new(bounds, rotation, user_unit)),
     };
     let mut error = reader
         .content(
@@ -1620,6 +1778,7 @@ fn read_page(
             Matrix::ID,
             Stroke::default(),
             TextPaint::default(),
+            None,
         )
         .err();
     if error.is_none()
@@ -1643,6 +1802,7 @@ fn read_page(
         sec.properties
             .insert("text_extraction".into(), status.into());
     }
+    sec.pdf_layout = reader.drawing.map(Box::new);
     layout(reader.fragments, reader.rules, reader.verticals, sec);
     match error {
         Some(e) => Err(e),

@@ -1,5 +1,5 @@
 use rdocs2md::{
-    batch, load_sheets,
+    batch, load_sheets_with_layout,
     model::*,
     output, parallel, recover_document,
     render::{HtmlLayout, render_with_layout},
@@ -32,10 +32,10 @@ Example: rdocs2md "report.pdf" -o "report.md"
   --slides, --sheets, --chapters, --range   Aliases for --pages
   --sheet NAME|NUMBER      Select XLS/XLSX sheets by title or 1-based number (repeatable)
   --json PATH              Also save JSON IR to a file, or a directory for multiple inputs
-  --extract-images         Save embedded images as separate files (HTML embeds them by default)
+  --extract-images         Save images as separate files and link to them in HTML
   --image-dir DIRECTORY    Select image destination (implies extraction)
   --no-extract-images      Disable separate image files and ignore --image-dir
-  --include-images         Inline images into HTML results, including when extracting files
+  --include-images         Embed images in HTML (images are omitted by default)
   -r, --recursive          Scan subfolders for directory and wildcard inputs
   -j, --jobs NUMBER        Parallel workers for batch conversion (1-64, default: CPU count)
   --max-inflight-bytes SIZE  Cap concurrent batch input bytes (default: 1 GiB, 0: none)
@@ -221,8 +221,9 @@ fn convert(
 ) -> Result<Completed> {
     // Workers run this closure on their own thread, so the budget is per input.
     let _budget = rdocs2md::limits::start(a.timeout);
-    let images = a.extract_images || (a.query.is_none() && a.format == "html");
-    let d = load_sheets(input, images, a.range.as_deref(), &a.sheets)?;
+    let html = a.query.is_none() && a.format == "html";
+    let images = a.extract_images || (html && a.include_images);
+    let d = load_sheets_with_layout(input, images, html, a.range.as_deref(), &a.sheets)?;
     if let Some(query) = &a.query {
         let result = query.find(&d);
         let mut emit = if multi {
@@ -254,7 +255,7 @@ fn convert(
             }
         };
         links = output::extract(&d, &dir, base)?;
-        if a.include_images && a.format == "html" {
+        if a.include_images && html {
             links = output::inline(&d, &links)?;
         }
     }

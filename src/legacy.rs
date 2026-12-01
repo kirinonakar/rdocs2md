@@ -49,7 +49,12 @@ fn stream(ole: &mut Ole, name: &str) -> Result<Vec<u8>> {
     st.take(PART_LIMIT as u64 + 1).read_to_end(&mut v)?;
     Ok(v)
 }
-pub fn parse(data: &[u8], images: bool, range: Option<&SectionRange>) -> Result<Document> {
+pub fn parse(
+    data: &[u8],
+    images: bool,
+    preserve_layout: bool,
+    range: Option<&SectionRange>,
+) -> Result<Document> {
     // The CFB reader validates allocation chains even in compatibility mode.
     // Some PowerPoint producers leave directory name terminators uninitialized.
     let mut ole = cfb::CompoundFile::open(Cursor::new(data))?;
@@ -61,7 +66,7 @@ pub fn parse(data: &[u8], images: bool, range: Option<&SectionRange>) -> Result<
     } else if ole.is_stream("/WordDocument") {
         word(&mut ole, range)
     } else if ole.is_stream("/PowerPoint Document") {
-        ppt(&mut ole, images, range)
+        ppt(&mut ole, preserve_layout, range)
     } else if ole.is_stream("/Workbook") {
         crate::xls::parse(&stream(&mut ole, "/Workbook")?, range)
     } else {
@@ -2274,7 +2279,7 @@ impl PptFrames<'_> {
     }
 }
 
-fn ppt(ole: &mut Ole, images: bool, range: Option<&SectionRange>) -> Result<Document> {
+fn ppt(ole: &mut Ole, preserve_layout: bool, range: Option<&SectionRange>) -> Result<Document> {
     let data = stream(ole, "/PowerPoint Document")?;
     let user = stream(ole, "/Current User")?;
     let cu = record(&user, 0)?;
@@ -2329,7 +2334,7 @@ fn ppt(ole: &mut Ole, images: bool, range: Option<&SectionRange>) -> Result<Docu
     let mut size = None;
     for r in children(d.body) {
         let r = r?;
-        if images
+        if preserve_layout
             && r.kind == 1001
             && let (Ok(w), Ok(h)) = (u32le(r.body, 0), u32le(r.body, 4))
             && (576..=32256).contains(&w)

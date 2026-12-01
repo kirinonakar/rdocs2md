@@ -284,7 +284,7 @@ fn ooxml(
     main: &str,
     kind: &str,
     range: Option<&SectionRange>,
-    images: bool,
+    preserve_layout: bool,
 ) -> Result<Document> {
     let mut doc = Document::new(kind);
     metadata(pkg, &mut doc, "docProps/core.xml")?;
@@ -511,8 +511,8 @@ fn ooxml(
             let slide_size = child(root, "sldSz")
                 .and_then(|n| dimensions(n, "cx", "cy"))
                 .filter(|&(w, h)| w > 0. && h > 0.);
-            let positioned_size =
-                slide_size.filter(|&(w, h)| images && w <= 190_500_000. && h <= 190_500_000.);
+            let positioned_size = slide_size
+                .filter(|&(w, h)| preserve_layout && w <= 190_500_000. && h <= 190_500_000.);
             let palette = if positioned_size.is_some() {
                 slides::palette(pkg, types.get("theme")).unwrap_or_default()
             } else {
@@ -645,7 +645,17 @@ fn ooxml(
                 doc.sections.push(sec);
             }
         }
-        "xlsx" => return crate::sheets::xlsx(pkg, doc, root, &rules.rels, &types, range, images),
+        "xlsx" => {
+            return crate::sheets::xlsx(
+                pkg,
+                doc,
+                root,
+                &rules.rels,
+                &types,
+                range,
+                preserve_layout,
+            );
+        }
         _ => return Err("unknown office format".into()),
     }
     Ok(doc)
@@ -1049,7 +1059,12 @@ fn hwpx(pkg: &mut Package, range: Option<&SectionRange>) -> Result<Document> {
     }
     Ok(doc)
 }
-pub fn package(data: &[u8], images: bool, range: Option<&SectionRange>) -> Result<Document> {
+pub fn package(
+    data: &[u8],
+    images: bool,
+    preserve_layout: bool,
+    range: Option<&SectionRange>,
+) -> Result<Document> {
     let mut pkg = Package::new(data)?;
     let mime = if pkg.has("mimetype") {
         pkg.text("mimetype")?
@@ -1083,7 +1098,7 @@ pub fn package(data: &[u8], images: bool, range: Option<&SectionRange>) -> Resul
             } else {
                 return Err("unsupported Office content type".into());
             };
-            ooxml(&mut pkg, main, kind, range, images)?
+            ooxml(&mut pkg, main, kind, range, preserve_layout)?
         }
         _ => return Err("unrecognized ZIP document structure".into()),
     };
