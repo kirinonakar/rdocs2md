@@ -27,13 +27,14 @@ Example: rdocs2md "report.pdf" -o "report.md"
   --stdout                 Write the document, or JSON Lines for multiple inputs
   --format md|html|json|csv  Select output format (default: md); csv needs a workbook
   --mode semantic|layout|hybrid   Markdown rendering mode (default: hybrid)
-  --layout flow|document         HTML page layout (default: flow)
+  --layout flow|document         HTML page layout (flow by default). Markdown ignores it.
   --pages RANGE            Select 1-based section indexes, e.g. 1-3,5
   --slides, --sheets, --chapters, --range   Aliases for --pages
-  --sheet NAME|NUMBER      Select workbook sheets by title or 1-based number (repeatable; xls, xlsx, ods)
+  --sheet NAME|NUMBER      Select XLS/XLSX sheets by title or 1-based number (repeatable)
   --json PATH              Also save JSON IR to a file, or a directory for multiple inputs
   --extract-images         Save embedded images as separate files (HTML embeds them by default)
   --image-dir DIRECTORY    Select image destination (implies extraction)
+  --no-extract-images      Disable separate image files and ignore --image-dir
   --include-images         Inline images into HTML results, including when extracting files
   -r, --recursive          Scan subfolders for directory and wildcard inputs
   -j, --jobs NUMBER        Parallel workers for batch conversion (1-64, default: CPU count)
@@ -77,6 +78,7 @@ fn parse(args: Vec<String>) -> Result<Args> {
     let mut case_sensitive = false;
     let mut limit = None;
     let mut layout = None;
+    let mut extract_images = None;
     let mut it = args.into_iter();
     while let Some(s) = it.next() {
         let mut val = || it.next().ok_or_else(|| format!("missing value for {s}"));
@@ -84,12 +86,10 @@ fn parse(args: Vec<String>) -> Result<Args> {
             "-o" | "--output" => a.out = Some(val()?.into()),
             "--out-dir" => a.dir = Some(val()?.into()),
             "--json" => a.meta = Some(val()?.into()),
-            "--extract-images" => a.extract_images = true,
+            "--extract-images" => extract_images = Some(true),
+            "--no-extract-images" => extract_images = Some(false),
             "--include-images" => a.include_images = true,
-            "--image-dir" => {
-                a.image_dir = Some(val()?.into());
-                a.extract_images = true
-            }
+            "--image-dir" => a.image_dir = Some(val()?.into()),
             "--stdout" => a.stdout = true,
             "-r" | "--recursive" => a.recursive = true,
             "-j" | "--jobs" => {
@@ -133,6 +133,7 @@ fn parse(args: Vec<String>) -> Result<Args> {
     {
         return Err("invalid format or mode (see --help)".into());
     }
+    a.extract_images = extract_images.unwrap_or(a.image_dir.is_some());
     if let Some(query) = query {
         if a.out.is_some()
             || a.dir.is_some()

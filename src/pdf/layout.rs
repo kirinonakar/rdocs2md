@@ -1,4 +1,4 @@
-use super::math::{Glyph, Script, Segment, to_latex};
+use super::math::{Formula, Glyph, mark_vector_bars, reconstruct};
 use crate::model::{Block, Cell, Properties, Run, Section, push_run};
 use std::{collections::BTreeMap, ops::Range};
 
@@ -272,19 +272,25 @@ fn baseline_bands(mut fragments: Vec<Fragment>) -> Vec<Vec<Fragment>> {
     fragments.sort_by(|a, b| b.y.total_cmp(&a.y).then_with(|| a.x.total_cmp(&b.x)));
     let mut bands: Vec<Vec<Fragment>> = Vec::new();
     for f in fragments {
-        if bands
-            .last()
-            .and_then(|b| b.first())
-            .is_none_or(|first| first.y - f.y > 1.15)
-        {
+        if bands.last().and_then(|b| b.first()).is_none_or(|first| {
+            let numbered = f.first_text().trim().strip_suffix('.').is_some_and(|n| {
+                (1..=3).contains(&n.len()) && n.bytes().all(|b| b.is_ascii_digit())
+            });
+            let tolerance = if numbered { 1.7 } else { 1.15 };
+            first.y - f.y > tolerance
+        }) {
             bands.push(Vec::new());
         }
         bands.last_mut().unwrap().push(f);
     }
     for band in &mut bands {
+        let baseline = band[0].y;
         band.sort_by(|a, b| a.x.total_cmp(&b.x));
         let mut lines: Vec<Fragment> = Vec::new();
         for mut f in std::mem::take(band) {
+            if f.horizontal {
+                f.y = baseline;
+            }
             if let Some(prev) = lines.last_mut()
                 && prev.horizontal
                 && f.horizontal
@@ -2197,28 +2203,6 @@ fn reflow(items: Vec<Item>, out: &mut Vec<Block>) {
     }
 }
 
-fn math_glyph(f: &Fragment) -> Glyph {
-    Glyph {
-        x: f.x,
-        end: f.end,
-        y: f.y,
-        size: f.size,
-        segments: f
-            .runs
-            .iter()
-            .map(|r| Segment {
-                text: r.text.clone(),
-                script: match r.style.script.as_deref() {
-                    Some("sup") => Some(Script::Sup),
-                    Some("sub") => Some(Script::Sub),
-                    _ => None,
-                },
-                latex: false,
-            })
-            .collect(),
-    }
-}
-
 fn zone_root(parent: &mut [usize], mut node: usize) -> usize {
     while parent[node] != node {
         parent[node] = parent[parent[node]];
@@ -2227,92 +2211,345 @@ fn zone_root(parent: &mut [usize], mut node: usize) -> usize {
     node
 }
 
-/// Rebuilds HWP equation objects as single LaTeX runs. Only the equation font
-/// is grouped, so surrounding prose keeps its own fragments and reading order.
-fn math_zones(pieces: &mut Vec<Fragment>) {
-    let candidates: Vec<usize> = (0..pieces.len())
-        .filter(|&i| pieces[i].horizontal && pieces[i].size > 0. && hyhwp_eq_font(&pieces[i]))
-        .collect();
-    // Some PDF writers draw the same glyph twice (bold simulation or a shadow),
-    // which would otherwise duplicate every token inside one formula.
-    let text_of = |i: usize| -> String {
-        pieces[i]
-            .runs
+fn formula_run(formula: Formula, source: &Run) -> Run {
+    Run {
+        latex: Some(formula.latex.clone()),
+        mathml: Some(format!("<math>{}</math>", formula.mathml)),
+        text: formula.latex,
+        link: source.link.clone(),
+        visibility_flags: source.visibility_flags.clone(),
+        ..Run::default()
+    }
+}
+
+fn brace_piece(f: &Fragment) -> bool {
+    hyhwp_eq_font(f) && matches!(f.first_text(), "⎧" | "⎨" | "⎩" | "⎪")
+}
+
+fn case_formula(f: &Fragment) -> Formula {
+    let mut formula = Formula::default();
+    for run in &f.runs {
+        let (latex, mathml) = match (&run.latex, &run.mathml) {
+            (Some(latex), Some(mathml)) => (
+                latex.clone(),
+                mathml
+                    .strip_prefix("<math>")
+                    .and_then(|m| m.strip_suffix("</math>"))
+                    .unwrap_or(mathml)
+                    .to_string(),
+            ),
+            _ => (
+                format!(r"\text{{{}}}", crate::latex::escape_text(&run.text)),
+                format!("<mtext>{}</mtext>", crate::render::escape(&run.text)),
+            ),
+        };
+        formula.append(Formula { latex, mathml });
+    }
+    formula
+}
+
+fn math_cases(pieces: &mut Vec<Fragment>, verticals: &[VerticalRule]) {
+    let mut removed = vec![false; pieces.len()];
+    let mut rebuilt = Vec::new();
+    for (middle, brace) in pieces
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| brace_piece(f) && f.first_text() == "⎨")
+    {
+        let size = brace.size;
+        let left = brace.x;
+        let y = brace.y;
+        let aligned = |f: &Fragment| (f.x - left).abs() <= size * 0.12;
+        let limit = |symbol: &str, upper: bool| {
+            pieces
+                .iter()
+                .find(|f| {
+                    f.first_text() == symbol
+                        && aligned(f)
+                        && (size * 0.7..=size * 3.8)
+                            .contains(&(if upper { f.y - y } else { y - f.y }))
+                })
+                .map(|f| f.y)
+        };
+        let (Some(top), Some(bottom)) = (limit("⎧", true), limit("⎩", false)) else {
+            continue;
+        };
+        let Some((prefix, prefix_fragment)) = pieces.iter().enumerate().find(|&(i, f)| {
+            !removed[i]
+                && (f.y - y).abs() <= size * 0.21
+                && (-size * 0.22..=size * 0.84).contains(&(left - f.end))
+                && f.runs
+                    .last()
+                    .and_then(|r| r.latex.as_deref())
+                    .is_some_and(|s| s.ends_with('='))
+        }) else {
+            continue;
+        };
+        let right = verticals
             .iter()
-            .map(|r| r.text.trim())
-            .collect::<Vec<_>>()
-            .join("")
-    };
-    let mut math: Vec<usize> = Vec::with_capacity(candidates.len());
-    let mut duplicates: Vec<usize> = Vec::new();
-    for i in candidates {
-        let text = text_of(i);
-        let duplicate = math.iter().any(|&k| {
-            text_of(k) == text
-                && (pieces[k].y - pieces[i].y).abs() < 0.6
-                && (pieces[k].x - pieces[i].x).abs() < 1.5
+            .filter(|v| v.x > brace.end && v.bottom < bottom && v.top > top)
+            .map(|v| v.x)
+            .fold(brace.end + size * 28., f32::min);
+        let mut leaders: Vec<_> = pieces
+            .iter()
+            .enumerate()
+            .filter(|&(i, f)| {
+                !removed[i]
+                    && f.horizontal
+                    && !brace_piece(f)
+                    && f.runs[0].latex.is_some()
+                    && (bottom - size * 0.45..=top + size * 0.2).contains(&f.y)
+                    && (brace.end - size * 0.12..=brace.end + size * 1.5).contains(&f.x)
+            })
+            .collect();
+        leaders.sort_by(|(_, a), (_, b)| b.y.total_cmp(&a.y));
+        if !(2..=8).contains(&leaders.len())
+            || leaders
+                .windows(2)
+                .any(|w| w[0].1.y - w[1].1.y < size * 0.65)
+        {
+            continue;
+        }
+        let mut selected = vec![prefix, middle];
+        let mut end = brace.end;
+        let mut rows = Vec::new();
+        for (i, leader) in leaders {
+            let mut row: Vec<_> = pieces
+                .iter()
+                .enumerate()
+                .filter(|&(j, f)| {
+                    j != i
+                        && !removed[j]
+                        && f.horizontal
+                        && !brace_piece(f)
+                        && (f.y - leader.y).abs() <= size * 0.21
+                        && f.x >= leader.end - size * 0.10
+                        && f.end <= right
+                })
+                .collect();
+            row.sort_by(|(_, a), (_, b)| a.x.total_cmp(&b.x));
+            let mut condition = Formula::default();
+            let mut row_end = leader.end;
+            selected.push(i);
+            for (j, f) in row {
+                if f.x - row_end > size * 3.2 {
+                    break;
+                }
+                condition.append(case_formula(f));
+                selected.push(j);
+                row_end = row_end.max(f.end);
+            }
+            rows.push((case_formula(leader), condition));
+            end = end.max(row_end);
+        }
+        let mut formula = case_formula(prefix_fragment);
+        formula.append(Formula::cases(rows));
+        selected.extend(pieces.iter().enumerate().filter_map(|(i, f)| {
+            (brace_piece(f) && aligned(f) && (bottom..=top).contains(&f.y)).then_some(i)
+        }));
+        for i in selected {
+            removed[i] = true;
+        }
+        rebuilt.push(Fragment {
+            x: prefix_fragment.x,
+            end,
+            y,
+            size,
+            horizontal: true,
+            discretionary_hyphen: false,
+            runs: vec![formula_run(formula, &prefix_fragment.runs[0])],
         });
+    }
+    let mut keep = removed.into_iter();
+    pieces.retain(|_| !keep.next().unwrap());
+    pieces.extend(rebuilt);
+}
+
+// Wide HWP fractions can be drawn with a vector rule instead of the font's
+// stretched bar. Recover a rule only between equation glyphs on both sides.
+fn math_path_rules(
+    pieces: &mut Vec<Fragment>,
+    rules: &mut Vec<HorizontalRule>,
+    verticals: &[VerticalRule],
+) {
+    let mut recovered = Vec::new();
+    rules.retain(|r| {
+        if r.style != "solid"
+            || r.width > 1.5
+            || verticals.iter().any(|v| {
+                v.bottom <= r.y + 0.5
+                    && v.top >= r.y - 0.5
+                    && ((v.x - r.left).abs() < 1. || (v.x - r.right).abs() < 1.)
+            })
+        {
+            return true;
+        }
+        let inside = |f: &Fragment| {
+            let center = (f.x + f.end) * 0.5;
+            f.horizontal && center >= r.left && center <= r.right
+        };
+        let Some(above) = pieces.iter().find(|f| {
+            inside(f)
+                && hyhwp_eq_font(f)
+                && !matches!(
+                    f.first_text(),
+                    "─" | "(" | ")" | "{" | "}" | "[" | "]" | "|"
+                )
+                && (f.size * 0.31..=f.size * 0.94).contains(&(f.y - r.y))
+        }) else {
+            return true;
+        };
+        let size = above.size;
+        let under = |f: &Fragment| (size * 0.63..=size * 1.31).contains(&(r.y - f.y));
+        if !pieces
+            .iter()
+            .any(|f| inside(f) && under(f) && hyhwp_eq_font(f))
+            || pieces.iter().any(|f| {
+                !hyhwp_eq_font(f)
+                    && f.runs.iter().any(|r| !r.text.trim().is_empty())
+                    && (f.y - r.y).abs() <= size * 1.22
+                    && f.end.min(r.right) - f.x.max(r.left) >= size * 0.5
+            })
+        {
+            return true;
+        }
+        let glyph = Glyph::path_rule(r.left, r.right, r.y, size);
+        let mut run = above.runs[0].clone();
+        run.text = glyph.text;
+        recovered.push(Fragment {
+            x: glyph.x,
+            end: glyph.end,
+            y: glyph.y,
+            size,
+            horizontal: true,
+            discretionary_hyphen: false,
+            runs: vec![run],
+        });
+        false
+    });
+    pieces.extend(recovered);
+}
+
+/// Group the individually positioned glyphs without crossing intervening
+/// prose or pulling a formula in from another line of the page.
+fn math_zones(pieces: &mut Vec<Fragment>) {
+    let prime = |f: &Fragment| f.runs.len() == 1 && matches!(f.first_text().trim(), "′" | "″");
+    let mut candidates: Vec<_> = pieces
+        .iter()
+        .enumerate()
+        .filter_map(|(i, f)| {
+            (f.horizontal && f.size > 0. && !brace_piece(f) && (hyhwp_eq_font(f) || prime(f)))
+                .then_some(i)
+        })
+        .collect();
+    if candidates.len() > 8192 {
+        return;
+    }
+    candidates.sort_by(|&a, &b| pieces[a].y.total_cmp(&pieces[b].y));
+    let mut math: Vec<usize> = Vec::new();
+    let mut consumed = Vec::new();
+    for i in candidates {
+        let f = &pieces[i];
+        let duplicate = math
+            .iter()
+            .rev()
+            .take_while(|&&j| f.y - pieces[j].y < 0.45)
+            .any(|&j| {
+                let g = &pieces[j];
+                (g.x - f.x).abs() < 0.4
+                    && g.first_text() == f.first_text()
+                    && g.runs[0].visibility_flags == f.runs[0].visibility_flags
+            });
         if duplicate {
-            duplicates.push(i);
+            consumed.push(i);
         } else {
             math.push(i);
         }
     }
-    if math.len() < 2 && duplicates.is_empty() {
-        return;
-    }
-    let glyphs: Vec<Glyph> = math.iter().map(|&i| math_glyph(&pieces[i])).collect();
+
+    let mut glyphs: Vec<_> = math
+        .iter()
+        .map(|&i| {
+            let f = &pieces[i];
+            let text: String = f.runs.iter().map(|r| r.text.as_str()).collect();
+            Glyph::new(f.x, f.end, f.y, f.size, text.trim())
+        })
+        .collect();
+    mark_vector_bars(&mut glyphs);
+    let prose: Vec<_> = pieces
+        .iter()
+        .filter(|f| {
+            f.horizontal
+                && f.size > 0.
+                && !hyhwp_eq_font(f)
+                && !prime(f)
+                && f.runs.iter().any(|r| !r.text.trim().is_empty())
+        })
+        .collect();
     let mut parent: Vec<usize> = (0..math.len()).collect();
-    for a in 0..math.len() {
-        for b in (a + 1)..math.len() {
-            let (left, right) = (&glyphs[a], &glyphs[b]);
-            let size = left.size.max(right.size);
-            let gap = (right.x - left.end).max(left.x - right.end);
-            if (left.y - right.y).abs() <= size * 2.5 && gap <= size * 2. {
-                let (ra, rb) = (zone_root(&mut parent, a), zone_root(&mut parent, b));
-                parent[ra] = rb;
+    // Limit the vertical sweep even on pages with pathological glyph sizes.
+    let max_gap = 96.;
+    for (a, left) in glyphs.iter().enumerate() {
+        for (b, right) in glyphs
+            .iter()
+            .enumerate()
+            .skip(a + 1)
+            .take_while(|(_, g)| g.y - left.y <= max_gap)
+        {
+            let l = &pieces[math[a]].runs[0];
+            let r = &pieces[math[b]].runs[0];
+            if !left.adjacent(right) || l.visibility_flags != r.visibility_flags || l.link != r.link
+            {
+                continue;
             }
+            let inner_left = left.end.min(right.end);
+            let inner_right = left.x.max(right.x);
+            if inner_right > inner_left + 0.5
+                && prose.iter().any(|f| {
+                    (f.y - left.y).abs().min((f.y - right.y).abs()) <= f.size * 0.2
+                        && f.end.min(inner_right) - f.x.max(inner_left) > f.size * 0.16
+                })
+            {
+                continue;
+            }
+            let (ra, rb) = (zone_root(&mut parent, a), zone_root(&mut parent, b));
+            parent[ra] = rb;
         }
     }
+
     let mut groups: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
     for a in 0..math.len() {
         let root = zone_root(&mut parent, a);
         groups.entry(root).or_default().push(a);
     }
-    let mut consumed = Vec::new();
+
     let mut rebuilt = Vec::new();
     for members in groups.into_values() {
-        if members.len() < 2 || members.len() > 40 {
+        if members.len() > 256 || members.iter().all(|&m| prime(&pieces[math[m]])) {
             continue;
         }
-        let items: Vec<Glyph> = members.iter().map(|&m| glyphs[m].clone()).collect();
-        let Some(latex) = to_latex(&items) else {
-            continue;
-        };
-        // A rebuilt formula that dropped glyphs is worse than the plain text
-        // that was extracted from the same page, so it is discarded.
-        let alnum = |text: &str| text.chars().filter(|c| c.is_alphanumeric()).count();
-        let plain: String = items
-            .iter()
-            .flat_map(|g| g.segments.iter().map(|s| s.text.as_str()))
-            .collect();
-        if alnum(&latex) + 2 < alnum(&plain) || latex.len() > 320 {
-            continue;
-        }
+        let items: Vec<_> = members.iter().map(|&m| glyphs[m].clone()).collect();
         let x = items.iter().map(|g| g.x).fold(f32::INFINITY, f32::min);
         let end = items
             .iter()
             .map(|g| g.end)
             .fold(f32::NEG_INFINITY, f32::max);
-        let size = items.iter().map(|g| g.size).fold(0., f32::max);
-        let y = items
+        let Some((formula, mut y, size)) = reconstruct(items) else {
+            continue;
+        };
+        // Inline formulas can be slightly above the prose baseline. Align
+        // them before joining the reading-order rows.
+        if let Some(f) = prose
             .iter()
-            .find(|g| g.size >= size - 0.01)
-            .map_or(0., |g| g.y);
-        let text: Vec<&str> = members
-            .iter()
-            .flat_map(|&m| pieces[math[m]].runs.iter().map(|r| r.text.as_str()))
-            .collect();
+            .copied()
+            .filter(|f| {
+                (f.y - y).abs() <= size * 0.22 && (f.x - end).max(x - f.end).abs() <= size * 1.15
+            })
+            .min_by(|a, b| (a.y - y).abs().total_cmp(&(b.y - y).abs()))
+        {
+            y = f.y;
+        }
+        let source = &pieces[math[members[0]]].runs[0];
         rebuilt.push(Fragment {
             x,
             end,
@@ -2320,23 +2557,18 @@ fn math_zones(pieces: &mut Vec<Fragment>) {
             size,
             horizontal: true,
             discretionary_hyphen: false,
-            runs: vec![Run {
-                latex: Some(latex),
-                text: text.join(" "),
-                ..Run::default()
-            }],
+            runs: vec![formula_run(formula, source)],
         });
         consumed.extend(members.into_iter().map(|m| math[m]));
     }
-    if rebuilt.is_empty() && duplicates.is_empty() {
-        return;
-    }
-    consumed.extend(duplicates);
     consumed.sort_unstable();
-    consumed.dedup();
-    for i in consumed.into_iter().rev() {
-        pieces.remove(i);
-    }
+    let mut position = 0;
+    let mut consumed = consumed.into_iter().peekable();
+    pieces.retain(|_| {
+        let keep = consumed.next_if_eq(&position).is_none();
+        position += 1;
+        keep
+    });
     pieces.extend(rebuilt);
 }
 
@@ -2362,7 +2594,9 @@ pub(super) fn layout(
             .any(|r| r.image.is_some() || !r.text.trim().is_empty())
             && (total == 0 || unknown * 2 < total)
     });
+    math_path_rules(&mut pieces, &mut rules, &verticals);
     math_zones(&mut pieces);
+    math_cases(&mut pieces, &verticals);
     let mut bands = baseline_bands(pieces);
     rules.sort_by(|a, b| b.y.total_cmp(&a.y));
     let mut items = grid_tables(&mut bands, &rules, &verticals);

@@ -14,6 +14,8 @@ pub mod output;
 mod package;
 pub mod parallel;
 mod pdf;
+#[cfg(windows)]
+mod pdf_pages;
 mod raster;
 pub mod render;
 mod rtf;
@@ -38,7 +40,7 @@ pub fn load_range(path: &Path, images: bool, range: Option<&str>) -> Result<Docu
     load_sheets(path, images, range, &[])
 }
 
-/// Load a document and keep only the named workbook sheets, if any.
+/// Load a document and apply any sheet selectors to XLS and XLSX workbooks.
 pub fn load_sheets(
     path: &Path,
     images: bool,
@@ -59,7 +61,11 @@ pub fn load_sheets(
     if bytes.len() == FILE_LIMIT && f.read(&mut [0])? != 0 {
         return Err("file limit exceeded".into());
     }
-    convert_selected(&bytes, images, range.as_ref(), sheets, Some(path))
+    let mut document = convert_selected(&bytes, images, range.as_ref(), sheets, Some(path))?;
+    if cfg!(windows) && images && document.format == "pdf" {
+        document.pdf_source = Some(bytes);
+    }
+    Ok(document)
 }
 pub fn convert(b: &[u8], images: bool) -> Result<Document> {
     convert_sheets(b, images, None, &[])
@@ -69,7 +75,7 @@ pub fn convert_range(b: &[u8], images: bool, range: Option<&str>) -> Result<Docu
     convert_sheets(b, images, range, &[])
 }
 
-/// Convert in-memory bytes and keep only the named workbook sheets, if any.
+/// Convert in-memory bytes and apply any sheet selectors to XLS and XLSX workbooks.
 pub fn convert_sheets(
     b: &[u8],
     images: bool,
@@ -77,7 +83,11 @@ pub fn convert_sheets(
     sheets: &[String],
 ) -> Result<Document> {
     let range = range.map(SectionRange::parse).transpose()?;
-    convert_selected(b, images, range.as_ref(), sheets, None)
+    let mut document = convert_selected(b, images, range.as_ref(), sheets, None)?;
+    if cfg!(windows) && images && document.format == "pdf" {
+        document.pdf_source = Some(b.to_vec());
+    }
+    Ok(document)
 }
 
 fn convert_selected(

@@ -527,7 +527,7 @@ fn symbol(s: &str) -> Option<&'static str> {
 }
 
 /// Escape the characters that are special in LaTeX text.
-fn escape_text(s: &str) -> String {
+pub(crate) fn escape_text(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
         match c {

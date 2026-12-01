@@ -99,20 +99,13 @@ fn thin_rectangle(points: &[(f32, f32)]) -> Option<(f32, f32, f32, f32)> {
     }
     let mut corners = 0u8;
     for &(x, y) in points {
-        let column = if (x - left).abs() <= 0.5 {
-            0
-        } else if (x - right).abs() <= 0.5 {
-            1
-        } else {
+        let (dx0, dx1) = ((x - left).abs(), (x - right).abs());
+        let (dy0, dy1) = ((y - bottom).abs(), (y - top).abs());
+        if dx0.min(dx1) > 0.5 || dy0.min(dy1) > 0.5 {
             return None;
-        };
-        let row = if (y - bottom).abs() <= 0.5 {
-            0
-        } else if (y - top).abs() <= 0.5 {
-            1
-        } else {
-            return None;
-        };
+        }
+        let column = usize::from(dx1 < dx0);
+        let row = usize::from(dy1 < dy0);
         let corner = 1 << (row * 2 + column);
         if corners & corner != 0 {
             return None;
@@ -238,13 +231,14 @@ fn hyhwp_eq_unicode(character: char) -> Option<char> {
         0xe043 => Some('*'),
         0xe044 => Some('('),
         0xe045 => Some(')'),
-        0xe046 | 0xe06d | 0xe0c5 => Some('−'),
+        0xe046 | 0xe0c5 => Some('−'),
+        0xe06d => Some('─'),
         0xe047 => Some('='),
         0xe048 => Some('+'),
-        0xe049 | 0xe07a | 0xe081 | 0xe084 => Some('['),
-        0xe04a | 0xe07b | 0xe085 => Some(']'),
-        0xe04b | 0xe078 | 0xe083 => Some('{'),
-        0xe04c | 0xe079 => Some('}'),
+        0xe049 | 0xe081 | 0xe084 => Some('['),
+        0xe04a | 0xe085 => Some(']'),
+        0xe04b | 0xe083 => Some('{'),
+        0xe04c => Some('}'),
         0xe04d | 0xe07d => Some('|'),
         0xe04e => Some(';'),
         0xe04f => Some(':'),
@@ -258,7 +252,8 @@ fn hyhwp_eq_unicode(character: char) -> Option<char> {
         0xe057 => Some('?'),
         0xe058 | 0xe06c => Some('←'),
         0xe059 => Some('¯'),
-        0xe05a | 0xe061 | 0xe06e => Some('→'),
+        0xe05a | 0xe061 => Some('→'),
+        0xe06e => Some('▸'),
         0xe05b | 0xe072 => Some('∫'),
         0xe05c => Some('√'),
         0xe05d => Some('´'),
@@ -270,8 +265,8 @@ fn hyhwp_eq_unicode(character: char) -> Option<char> {
         0xe064 => Some('↓'),
         0xe065 => Some('⌒'),
         0xe066 => Some('~'),
-        0xe067 => Some('Σ'),
-        0xe068 => Some('Π'),
+        0xe067 => Some('∑'),
+        0xe068 => Some('∏'),
         0xe06a => Some('∩'),
         0xe06b => Some('∪'),
         0xe06f => Some('⇐'),
@@ -282,6 +277,10 @@ fn hyhwp_eq_unicode(character: char) -> Option<char> {
         0xe075 => Some('∮'),
         0xe076 => Some('∯'),
         0xe077 => Some('∰'),
+        0xe078 => Some('⎧'),
+        0xe079 => Some('⎨'),
+        0xe07a => Some('⎩'),
+        0xe07b => Some('⎪'),
         0xe07c | 0xe07e => Some('('),
         0xe07f | 0xe082 => Some(')'),
         0xe086 => Some('Α'),
@@ -344,6 +343,7 @@ fn hyhwp_eq_unicode(character: char) -> Option<char> {
         0xe0cb..=0xe0e4 => char::from_u32(u32::from(b'A') + code - 0xe0cb),
         0xe0e5..=0xe0fe => char::from_u32(u32::from(b'a') + code - 0xe0e5),
         0xe0ff => Some('□'),
+        0xe100..=0xe102 => Some('|'),
         _ => None,
     }
 }
@@ -1223,7 +1223,8 @@ impl PageReader<'_> {
                     // Some tables space individual glyphs an entire column apart
                     // with Tc, even when several cells share one PDF string.
                     let tracking = state.char_spacing * state.scale;
-                    let separate_glyphs = state.scale > 0. && state.char_spacing > state.size.abs();
+                    let tracked_glyphs = state.scale > 0. && state.char_spacing > state.size.abs();
+                    let separate_glyphs = hyhwp_eq || tracked_glyphs;
                     let code_width = if font_metrics.cid_default.is_some() {
                         2
                     } else {
@@ -1321,6 +1322,9 @@ impl PageReader<'_> {
                         ..Style::default()
                     };
                     for (text, start, end) in segments {
+                        if hyhwp_eq && text.trim().is_empty() {
+                            continue;
+                        }
                         let (x, y) = basis.point(start, state.rise);
                         let (end_x, _) = basis.point(end, state.rise);
                         if !x.is_finite()

@@ -420,7 +420,12 @@ fn runs(
             .clone()
             .or_else(|| r.mathml.as_deref().and_then(crate::latex::from_mathml))
         {
-            t = if html {
+            t = if html
+                && r.latex.is_some()
+                && let Some(mathml) = &r.mathml
+            {
+                mathml.clone()
+            } else if html {
                 format!("<span class=\"math\">\\({}\\)</span>", escape(&latex))
             } else {
                 format!("${latex}$")
@@ -1654,6 +1659,7 @@ impl HtmlLayout {
     pub fn parse(value: Option<&str>, format: &str) -> Result<Self> {
         match value {
             None => Ok(Self::Flow),
+            Some(_) if format == "md" => Ok(Self::Flow),
             Some(_) if format != "html" => Err("HTML layout requires format html".into()),
             Some("flow") => Ok(Self::Flow),
             Some("document") => Ok(Self::Document),
@@ -1806,6 +1812,98 @@ pub fn render(doc: &Document, format: &str, mode: &str, links: &Properties) -> R
     render_with_layout(doc, format, mode, HtmlLayout::Flow, links)
 }
 
+#[cfg(windows)]
+fn pdf_document_html(doc: &Document, pages: &crate::pdf_pages::PdfPages) -> Result<String> {
+    let mut out = String::from(concat!(
+        "<!doctype html>\n<html>\n<head>\n<meta charset=\"utf-8\">\n",
+        "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n",
+        "<title>PDF</title>\n<style>\n",
+        "body { margin: 0; background: #e9e9e9; color: #171717; }\n",
+        ".pdf-page { margin: 1rem auto; max-width: 100%; }\n",
+        ".pdf-preview { display: block; width: 100%; height: auto; background: white; }\n",
+        ".pdf-text { box-sizing: border-box; background: white; padding: .65rem 1rem; font: 1rem/1.55 system-ui, sans-serif; overflow-wrap: anywhere; }\n",
+        ".pdf-text summary { cursor: pointer; }\n",
+        ".pdf-text table { border-collapse: collapse; }\n",
+        ".pdf-text :is(th,td) { border: 1px solid #999; padding: .25em .5em; }\n",
+        "@media print { body { background: white; } .pdf-page { margin: 0; break-inside: avoid; } ",
+        ".pdf-page + .pdf-page { break-before: page; } .pdf-preview { height: calc(var(--pdf-height) - 1px); object-fit: contain; } ",
+        ".pdf-preview + .pdf-text { display: none; } }\n",
+    ));
+    let css_end = out.len();
+    let mut page_rules = String::new();
+    out.push_str(
+        "</style>\n</head>\n<body>\n<main data-rdocs-layout=\"document\" data-format=\"pdf\">\n",
+    );
+    let links = Properties::new();
+    for (i, section) in doc.sections.iter().enumerate() {
+        crate::limits::check_request()?;
+        let page = section.index.unwrap_or(i + 1);
+        if section.properties.contains_key("skipped") {
+            writeln!(out, "<!-- page {page} skipped -->")?;
+            continue;
+        }
+        let has_preview = if let Ok(([width, height], bytes)) = pages.render(page) {
+            if out.len().saturating_add(bytes.len().div_ceil(3) * 4) > EXPANSION_LIMIT {
+                return Err(
+                    "PDF page previews exceed the HTML output limit; select fewer pages".into(),
+                );
+            }
+            writeln!(
+                page_rules,
+                "@page pdf{page} {{ size: {width:.3}pt {height:.3}pt; margin: 0; }}"
+            )?;
+            writeln!(
+                out,
+                "<section class=\"pdf-page\" aria-label=\"Page {page}\" style=\"page:pdf{page};width:{width:.3}pt;--pdf-height:{height:.3}pt\">"
+            )?;
+            writeln!(
+                out,
+                "<img class=\"pdf-preview\" loading=\"lazy\" width=\"{:.0}\" height=\"{:.0}\" alt=\"PDF page {page}\" src=\"data:image/png;base64,{}\">",
+                width * 4. / 3.,
+                height * 4. / 3.,
+                output::base64(&bytes)
+            )?;
+            true
+        } else {
+            writeln!(
+                out,
+                "<section class=\"pdf-page\" aria-label=\"Page {page}\" style=\"width:52rem\">"
+            )?;
+            false
+        };
+        if !section.blocks.is_empty() || !has_preview {
+            let (state, label) = if has_preview {
+                ("", "Page text")
+            } else {
+                (" open", "Page preview unavailable. Extracted text")
+            };
+            writeln!(
+                out,
+                "<details class=\"pdf-text\"{state}><summary>{label}</summary>"
+            )?;
+            for block in &section.blocks {
+                match block {
+                    Block::Paragraph { runs: items, .. }
+                        if items.iter().any(|r| !r.text.trim().is_empty()) =>
+                    {
+                        writeln!(out, "<p>{}</p>", runs(items, None, &links, false))?;
+                    }
+                    Block::Table { rows } => html_table(&mut out, rows, &links, TableStyle::Html)?,
+                    _ => {}
+                }
+            }
+            out.push_str("</details>\n");
+        }
+        out.push_str("</section>\n");
+        if out.len() + page_rules.len() > EXPANSION_LIMIT {
+            return Err("rendered document exceeds output limit".into());
+        }
+    }
+    out.push_str("</main>\n</body>\n</html>\n");
+    out.insert_str(css_end, &page_rules);
+    Ok(out)
+}
+
 pub fn render_with_layout(
     doc: &Document,
     format: &str,
@@ -1829,6 +1927,13 @@ pub fn render_with_layout(
     let html = format == "html";
     if !html && format != "md" {
         return Err("format must be md, html, json or csv".into());
+    }
+    #[cfg(windows)]
+    if layout == HtmlLayout::Document
+        && let Some(source) = &doc.pdf_source
+        && let Ok(pages) = crate::pdf_pages::PdfPages::open(source)
+    {
+        return pdf_document_html(doc, &pages);
     }
     let markdown_structure = !html && !matches!(doc.format.as_str(), "xls" | "xlsx" | "ods");
     let headings = if markdown_structure {

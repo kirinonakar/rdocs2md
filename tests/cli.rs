@@ -152,7 +152,7 @@ fn hwp3_resolves_linked_pictures_next_to_the_document() {
 }
 
 #[test]
-fn document_layout_preserves_page_breaks_and_requires_html() {
+fn document_layout_preserves_html_page_breaks_and_is_ignored_for_markdown() {
     let work = Scratch::new();
     fs::write(work.path("pages.rtf"), br"{\rtf1 first\page second}").unwrap();
     let flow = work.run(&["pages.rtf", "--format", "html", "--stdout"]);
@@ -182,12 +182,10 @@ fn document_layout_preserves_page_breaks_and_requires_html() {
     assert_eq!(html.matches("<section class=\"document-page\">").count(), 2);
     assert!(html.contains("first</p>") && html.contains("second</p>"));
     assert!(!html.contains("<hr class=\"page-break\">"));
-    assert_eq!(
-        work.run(&["pages.rtf", "--layout", "document"])
-            .status
-            .code(),
-        Some(2)
-    );
+    let markdown = work.run(&["pages.rtf", "--stdout"]);
+    let with_layout = work.run(&["pages.rtf", "--layout", "document", "--stdout"]);
+    assert!(with_layout.status.success(), "{:?}", with_layout.stderr);
+    assert_eq!(with_layout.stdout, markdown.stdout);
     assert_eq!(
         work.run(&["pages.rtf", "--format", "html", "--layout", "invalid"])
             .status
@@ -271,10 +269,22 @@ fn include_images_embeds_html_pictures_and_only_saves_explicit_extractions() {
     let inline = String::from_utf8(result.stdout).unwrap();
     assert!(inline.contains("src=\"data:image/gif;base64,R0lGOD"));
     assert!(!inline.contains("data-path="));
+    let result = d.run(&[
+        "pic.rtf",
+        "--format",
+        "html",
+        "--no-extract-images",
+        "--image-dir",
+        "missing-parent/ignored",
+        "--stdout",
+    ]);
+    assert!(result.status.success(), "{:?}", result.stderr);
+    assert_eq!(result.stdout, inline.as_bytes());
+    assert!(!d.path("missing-parent").exists());
 }
 
 #[test]
-fn csv_and_sheet_options_require_a_workbook() {
+fn csv_requires_a_workbook_but_sheet_selection_is_ignored_for_rtf() {
     let work = Scratch::new();
     fs::write(work.path("note.rtf"), br"{\rtf1 text}").unwrap();
     let csv = work.run(&["note.rtf", "--format", "csv", "--stdout"]);
@@ -285,12 +295,8 @@ fn csv_and_sheet_options_require_a_workbook() {
         String::from_utf8_lossy(&csv.stderr)
     );
     let sheet = work.run(&["note.rtf", "--sheet", "Sheet1", "--stdout"]);
-    assert_eq!(sheet.status.code(), Some(1));
-    assert!(
-        String::from_utf8_lossy(&sheet.stderr).contains("sheet selection"),
-        "{}",
-        String::from_utf8_lossy(&sheet.stderr)
-    );
+    assert!(sheet.status.success(), "{:?}", sheet.stderr);
+    assert_eq!(sheet.stdout, work.run(&["note.rtf", "--stdout"]).stdout);
     assert_eq!(
         work.run(&["note.rtf", "--format", "tsv"]).status.code(),
         Some(2)
@@ -483,16 +489,20 @@ fn mcp_advertises_and_renders_output_formats() {
         request(1, "initialize", json!({"protocolVersion":"2025-11-25"})),
         json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
         request(2, "tools/list", json!({})),
-        convert(3, json!({"path":"sample.rtf"})),
+        convert(
+            3,
+            json!({"path":"sample.rtf","layout":"document","sheet":""}),
+        ),
         convert(
             4,
-            json!({"path":"sample.rtf","format":"html","output_path":"sample.html"}),
+            json!({"path":"sample.rtf","format":"html","output_path":"sample.html",
+                   "layout":"document","extract_images":false,"image_dir":"","sheet":"1"}),
         ),
         request(
             5,
             "tools/call",
             json!({"name":"extract_document_range","arguments":{
-                "path":"sample.rtf","range":"2","format":"json"
+                "path":"sample.rtf","range":"2","format":"json","sheet":"1"
             }}),
         ),
         convert(6, json!({"path":"sample.rtf","format":"txt"})),
@@ -537,7 +547,8 @@ fn mcp_advertises_and_renders_output_formats() {
             14,
             "tools/call",
             json!({"name":"convert_documents","arguments":{
-                "paths":["pic.rtf"],"output_dir":"html-batch","format":"html","include_images":true
+                "paths":["pic.rtf"],"output_dir":"html-batch","format":"html","include_images":true,
+                "extract_images":false,"image_dir":"missing-parent/ignored","sheet":"1"
             }}),
         ),
         convert(
@@ -622,6 +633,7 @@ fn mcp_advertises_and_renders_output_formats() {
     let html = fs::read_to_string(work.path("sample.html")).unwrap();
     assert!(html.starts_with("<!doctype html>"));
     assert!(html.contains("First page"));
+    assert!(html.contains("data-rdocs-layout=\"document\""));
     assert_eq!(result(5)["isError"], false);
     let document: Value = serde_json::from_str(content(5)).unwrap();
     assert_eq!(document["sections"].as_array().unwrap().len(), 1);
@@ -668,6 +680,7 @@ fn mcp_advertises_and_renders_output_formats() {
     }
     assert!(!work.path("pic_images").exists());
     assert!(!work.path("html-batch/pic_images").exists());
+    assert!(!work.path("missing-parent").exists());
     assert!(content(15).contains("src=\"data:image/gif;base64,R0lGOD"));
     assert!(content(15).contains("data-path=\"saved-images/image-1.gif\""));
     assert!(work.path("saved-images/image-1.gif").is_file());

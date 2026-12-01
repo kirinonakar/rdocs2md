@@ -1,25 +1,6 @@
-//! Rebuilds LaTeX from positioned math glyphs on a PDF page.
-//!
-//! Hangul word processors draw an equation with ordinary glyphs of a private-use
-//! math font: a stretched minus glyph is a fraction bar or a radical overline and
-//! raised or lowered glyphs are scripts. Only geometry survives a PDF export, so
-//! the structures below are recovered from positions and glyph widths. Every
-//! routine is conservative: when a construct is not recognised the plain glyph
-//! text is emitted instead of inventing structure.
+//! Reconstructs equations from the positions and advances of HYhwpEQ glyphs.
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Script {
-    Sup,
-    Sub,
-}
-
-#[derive(Clone, Debug)]
-pub(super) struct Segment {
-    pub text: String,
-    pub script: Option<Script>,
-    /// The text already holds LaTeX and must not be mapped again.
-    pub latex: bool,
-}
+use crate::render::escape;
 
 #[derive(Clone, Debug)]
 pub(super) struct Glyph {
@@ -27,490 +8,653 @@ pub(super) struct Glyph {
     pub end: f32,
     pub y: f32,
     pub size: f32,
-    pub segments: Vec<Segment>,
+    pub text: String,
+    vector_bar: bool,
+    formula: Option<Formula>,
 }
 
 impl Glyph {
-    #[cfg(test)]
     pub(super) fn new(x: f32, end: f32, y: f32, size: f32, text: &str) -> Self {
         Self {
             x,
             end,
             y,
             size,
-            segments: vec![Segment {
-                text: text.into(),
-                script: None,
-                latex: false,
-            }],
+            text: text.into(),
+            vector_bar: false,
+            formula: None,
         }
     }
 
-    fn literal(x: f32, end: f32, y: f32, size: f32, latex: String) -> Self {
-        Self {
-            x,
-            end,
-            y,
-            size,
-            segments: vec![Segment {
-                text: latex,
-                script: None,
-                latex: true,
-            }],
-        }
+    fn fold(mut self, end: f32, y: f32, formula: Formula) -> Self {
+        self.end = end;
+        self.y = y;
+        self.text.clear();
+        self.formula = Some(formula);
+        self
     }
 
-    pub(super) fn width(&self) -> f32 {
-        (self.end - self.x).max(0.05)
+    pub(super) fn is_rule(&self) -> bool {
+        self.text == "─"
     }
 
-    fn text(&self) -> String {
-        self.segments.iter().map(|s| s.text.as_str()).collect()
+    // The font draws the rule well above the text origin. The same glyph is
+    // stretched horizontally for both a fraction bar and a radical overline.
+    pub(super) fn rule_y(&self) -> f32 {
+        self.y + self.size * 0.604
     }
 
-    /// A stretched dash glyph: a fraction bar or a radical overline.
-    fn is_rule(&self) -> bool {
-        if self.segments.iter().any(|s| s.latex || s.script.is_some()) {
-            return false;
-        }
-        let mut count = 0;
-        let mut rule = true;
-        for c in self.text().chars().filter(|c| !c.is_whitespace()) {
-            count += 1;
-            rule &= matches!(c, '−' | '-' | '─' | '—' | '–' | '‒' | '_');
-        }
-        // HWP draws a short fraction bar as a stretched dash barely wider than
-        // the glyph, so the width test must stay close to the font size.
-        rule && (1..=12).contains(&count) && self.width() > self.size * 0.85
+    pub(super) fn path_rule(left: f32, right: f32, y: f32, size: f32) -> Self {
+        Self::new(left, right, y - size * 0.604, size, "─")
     }
-}
 
-pub(super) fn to_latex(glyphs: &[Glyph]) -> Option<String> {
-    if glyphs.is_empty() {
-        return None;
+    fn arrowhead(&self, head: &Self) -> bool {
+        head.text == "▸"
+            && (head.x - self.end).abs() <= self.size * 0.38
+            && (head.y - self.y).abs() <= self.size * 0.13
     }
-    let body = tidy(&assemble(glyphs, 0));
-    // Unbalanced braces mean the geometry did not describe a formula, so the
-    // caller keeps the plain glyph text instead.
-    if body.is_empty() || !balanced(&body) {
-        return None;
-    }
-    Some(body)
-}
 
-fn balanced(latex: &str) -> bool {
-    let mut depth = 0i32;
-    for c in latex.chars() {
-        match c {
-            '{' => depth += 1,
-            '}' => {
-                depth -= 1;
-                if depth < 0 {
-                    return false;
-                }
+    fn fraction_baseline(&self) -> f32 {
+        self.rule_y() - self.size * 0.28
+    }
+
+    fn centre(&self) -> f32 {
+        (self.x + self.end) * 0.5
+    }
+
+    pub(super) fn adjacent(&self, other: &Self) -> bool {
+        let size = self.size.max(other.size);
+        let gap = (self.x.max(other.x) - self.end.min(other.end)).max(0.);
+        if self.is_rule() || other.is_rule() {
+            let (bar, glyph) = if self.is_rule() {
+                (self, other)
+            } else {
+                (other, self)
+            };
+            let dy = bar.rule_y() - glyph.y;
+            if bar.vector_bar {
+                return bar.arrowhead(glyph)
+                    || !glyph.is_rule()
+                        && glyph.centre() >= bar.x - size * 0.15
+                        && glyph.centre() <= bar.end + size * 0.42
+                        && (size * 0.65..=size * 1.26).contains(&dy);
             }
-            _ => {}
+            return (glyph.centre() >= bar.x - size * 0.22
+                && glyph.centre() <= bar.end + size * 0.22
+                && (-size * 1.20..=size * 1.60).contains(&dy))
+                || glyph.text == "√"
+                    && gap <= size * 0.24
+                    && (0.3 * size..=1.6 * size).contains(&dy)
+                || gap <= size * 0.66 && (glyph.y - bar.fraction_baseline()).abs() <= size * 0.13
+                || bar.arrowhead(glyph);
+        }
+        let dy = (self.y - other.y).abs();
+        if dy <= size * 0.16 {
+            return gap <= size * 0.7;
+        }
+        if operator_with_limits(self) || operator_with_limits(other) {
+            return dy <= size * 0.98 && gap <= size * 0.49;
+        }
+        let small = self.size.min(other.size);
+        if matches!(
+            self.text.as_str(),
+            "√" | "(" | ")" | "{" | "}" | "[" | "]" | "|" | "∫" | "∑"
+        ) || matches!(
+            other.text.as_str(),
+            "√" | "(" | ")" | "{" | "}" | "[" | "]" | "|" | "∫" | "∑"
+        ) {
+            return dy <= size * 0.78 && gap <= size * 0.45;
+        }
+        small <= size * 0.84
+            && (dy <= size * 0.86 && gap <= size * 0.46 || dy <= size * 1.04 && gap <= size * 0.14)
+    }
+}
+
+pub(super) fn mark_vector_bars(glyphs: &mut [Glyph]) {
+    let heads: Vec<_> = glyphs.iter().filter(|g| g.text == "▸").cloned().collect();
+    for bar in glyphs.iter_mut().filter(|g| g.is_rule()) {
+        bar.vector_bar = heads.iter().any(|head| bar.arrowhead(head));
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub(super) struct Formula {
+    pub latex: String,
+    pub mathml: String,
+}
+
+impl Formula {
+    pub(super) fn append(&mut self, other: Formula) {
+        if self.latex.ends_with(|c: char| c.is_ascii_alphabetic())
+            && other.latex.starts_with(|c: char| c.is_ascii_alphabetic())
+            && self
+                .latex
+                .rsplit(|c: char| !c.is_ascii_alphabetic())
+                .next()
+                .is_some_and(|word| self.latex[..self.latex.len() - word.len()].ends_with('\\'))
+        {
+            self.latex.push(' ');
+        }
+        self.latex.push_str(&other.latex);
+        self.mathml.push_str(&other.mathml);
+    }
+
+    fn row(&self) -> String {
+        format!("<mrow>{}</mrow>", self.mathml)
+    }
+
+    pub(super) fn cases(rows: Vec<(Self, Self)>) -> Self {
+        let latex = rows
+            .iter()
+            .map(|(value, condition)| format!("{} & {}", value.latex, condition.latex))
+            .collect::<Vec<_>>()
+            .join(r" \\ ");
+        let mathml: String = rows
+            .into_iter()
+            .map(|(value, condition)| {
+                format!(
+                    "<mtr><mtd>{}</mtd><mtd>{}</mtd></mtr>",
+                    value.row(),
+                    condition.row()
+                )
+            })
+            .collect();
+        Self {
+            latex: format!(r"\begin{{cases}}{latex}\end{{cases}}"),
+            mathml: format!(
+                r#"<mrow><mo stretchy="true">{{</mo><mtable columnalign="left left">{mathml}</mtable></mrow>"#
+            ),
         }
     }
-    depth == 0
-}
 
-fn assemble(glyphs: &[Glyph], depth: usize) -> String {
-    if glyphs.is_empty() || depth > 6 {
-        return glyphs.iter().map(segments_latex).collect();
+    fn fraction(num: Self, den: Self) -> Self {
+        Self {
+            latex: format!("\\frac{{{}}}{{{}}}", num.latex, den.latex),
+            mathml: format!("<mfrac>{}{}</mfrac>", num.row(), den.row()),
+        }
     }
-    let items = fold_radicals(glyphs.to_vec(), depth);
-    let items = fold_fractions(items, depth);
-    linear(&items, depth)
+
+    fn radical(body: Self, index: Option<Self>) -> Self {
+        if let Some(index) = index {
+            Self {
+                latex: format!("\\sqrt[{}]{{{}}}", index.latex, body.latex),
+                mathml: format!("<mroot>{}{}</mroot>", body.row(), index.row()),
+            }
+        } else {
+            Self {
+                latex: format!("\\sqrt{{{}}}", body.latex),
+                mathml: format!("<msqrt>{}</msqrt>", body.row()),
+            }
+        }
+    }
+
+    fn accent(self, command: &str, symbol: &str) -> Self {
+        Self {
+            latex: format!("\\{command}{{{}}}", self.latex),
+            mathml: format!(
+                r#"<mover accent="true">{}<mo>{symbol}</mo></mover>"#,
+                self.row()
+            ),
+        }
+    }
+
+    fn scripts(mut self, sub: Self, sup: Self, limits: bool) -> Self {
+        let lower = !sub.latex.is_empty();
+        let upper = !sup.latex.is_empty();
+        let tag = match (lower, upper, limits) {
+            (false, false, _) => return self,
+            (true, true, true) => "munderover",
+            (true, false, true) => "munder",
+            (false, true, true) => "mover",
+            (true, true, false) => "msubsup",
+            (true, false, false) => "msub",
+            (false, true, false) => "msup",
+        };
+        if lower {
+            self.latex.push_str(&format!("_{{{}}}", sub.latex));
+        }
+        if upper {
+            self.latex.push_str(&format!("^{{{}}}", sup.latex));
+        }
+        self.mathml = format!(
+            "<{tag}><mrow>{}</mrow>{}{}</{tag}>",
+            self.mathml,
+            if lower { sub.row() } else { String::new() },
+            if upper { sup.row() } else { String::new() }
+        );
+        self
+    }
 }
 
-// ---------------------------------------------------------------- radicals
+pub(super) fn reconstruct(glyphs: Vec<Glyph>) -> Option<(Formula, f32, f32)> {
+    let (body, y, size) = assemble(glyphs, 0)?;
+    (!body.latex.is_empty()).then_some((body, y, size))
+}
 
-fn fold_radicals(mut items: Vec<Glyph>, depth: usize) -> Vec<Glyph> {
+fn assemble(mut items: Vec<Glyph>, depth: usize) -> Option<(Formula, f32, f32)> {
+    if depth < 12 {
+        fold_radicals(&mut items, depth);
+        fold_accents(&mut items, depth);
+        fold_fractions(&mut items, depth);
+    }
+    items.retain(|g| !g.is_rule() && g.text != "▸");
+    items.sort_by(|a, b| a.x.total_cmp(&b.x));
+    fold_words(&mut items);
+    linear(items, depth)
+}
+
+fn take(items: &mut Vec<Glyph>, indices: &[usize]) -> Vec<Glyph> {
+    let mut taken = Vec::with_capacity(indices.len());
+    for &i in indices.iter().rev() {
+        taken.push(items.remove(i));
+    }
+    taken
+}
+
+fn fold_radicals(items: &mut Vec<Glyph>, depth: usize) {
+    loop {
+        let matched = items
+            .iter()
+            .enumerate()
+            .filter(|(_, g)| g.text == "√")
+            .filter_map(|(i, sign)| {
+                let bar = items
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, g)| {
+                        g.is_rule()
+                            && (g.x - sign.end).abs() <= sign.size * 0.52
+                            && (sign.size * 0.40..=sign.size * 1.58)
+                                .contains(&(g.rule_y() - sign.y))
+                    })
+                    .min_by(|(_, a), (_, b)| {
+                        (a.x - sign.end).abs().total_cmp(&(b.x - sign.end).abs())
+                    });
+                if let Some((j, bar)) = bar {
+                    Some((i, Some(j), bar.x, bar.end, bar.rule_y()))
+                } else {
+                    let next = items
+                        .iter()
+                        .filter(|g| {
+                            !g.is_rule()
+                                && !g.text.is_empty()
+                                && g.x >= sign.end - sign.size * 0.24
+                                && (g.y - sign.y).abs() <= sign.size * 0.25
+                        })
+                        .min_by(|a, b| a.x.total_cmp(&b.x))?;
+                    (next.x - sign.end <= sign.size * 0.6).then_some((
+                        i,
+                        None,
+                        next.x,
+                        next.end,
+                        sign.y + sign.size,
+                    ))
+                }
+            })
+            .min_by(|a, b| (a.3 - a.2).total_cmp(&(b.3 - b.2)));
+        let Some((i, overline, start, end, top)) = matched else {
+            break;
+        };
+        let sign = items[i].clone();
+        let mut radicand = Vec::new();
+        let mut index = Vec::new();
+        for (j, g) in items.iter().enumerate() {
+            if j == i || Some(j) == overline {
+                continue;
+            }
+            if g.size <= sign.size * 0.72
+                && g.x >= sign.x - sign.size * 0.3
+                && g.end <= start + sign.size * 0.15
+                && (sign.size * 0.14..=sign.size * 0.92).contains(&(g.y - sign.y))
+            {
+                index.push(j);
+            } else if g.centre() >= start - sign.size * 0.19
+                && g.centre() <= end + sign.size * 0.10
+                && g.y >= sign.y - sign.size * 1.05
+                && (if g.is_rule() { g.rule_y() } else { g.y }) < top - sign.size * 0.12
+            {
+                radicand.push(j);
+            }
+        }
+        let Some((body, baseline, _)) = assembled(items, &radicand, depth) else {
+            // A rule can be present even when all the radicand glyphs were lost.
+            items[i].text = "√ ".into();
+            continue;
+        };
+        let index_formula = assembled(items, &index, depth).map(|(body, _, _)| body);
+        let mut consumed: Vec<_> = radicand.into_iter().chain(index).chain(overline).collect();
+        consumed.push(i);
+        consumed.sort_unstable();
+        take(items, &consumed);
+        items.push(sign.fold(end, baseline, Formula::radical(body, index_formula)));
+    }
+}
+
+fn assembled(items: &[Glyph], indices: &[usize], depth: usize) -> Option<(Formula, f32, f32)> {
+    assemble(
+        indices.iter().map(|&i| items[i].clone()).collect(),
+        depth + 1,
+    )
+}
+
+fn fold_accents(items: &mut Vec<Glyph>, depth: usize) {
+    loop {
+        let matched = items
+            .iter()
+            .enumerate()
+            .filter(|(_, g)| g.is_rule())
+            .find_map(|(i, bar)| {
+                let head = items
+                    .iter()
+                    .enumerate()
+                    .find(|(_, g)| bar.arrowhead(g))
+                    .map(|(i, _)| i);
+                let width = bar.end - bar.x;
+                let body: Vec<_> = items
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, g)| {
+                        g.centre() >= bar.x - bar.size * 0.15
+                            && g.centre() <= bar.end + bar.size * 0.42
+                            && (bar.size * 0.52..=bar.size * 1.24).contains(&(bar.rule_y() - g.y))
+                            && (g.size - bar.size).abs() <= bar.size * 0.20
+                            && g.text.chars().next().is_some_and(char::is_alphabetic)
+                    })
+                    .map(|(j, _)| j)
+                    .collect();
+                let ink_width = body.first().map_or(0., |_| {
+                    let left = body
+                        .iter()
+                        .map(|&j| items[j].x)
+                        .fold(f32::INFINITY, f32::min);
+                    let right = body
+                        .iter()
+                        .map(|&j| items[j].end)
+                        .fold(f32::NEG_INFINITY, f32::max);
+                    right - left
+                });
+                let has_above = items.iter().any(|g| {
+                    g.centre() >= bar.x
+                        && g.centre() <= bar.end
+                        && (bar.size * 0.05..=bar.size * 1.3).contains(&(g.y - bar.rule_y()))
+                });
+                (ink_width >= width * 0.57 && (head.is_some() || !has_above))
+                    .then_some((i, head, body))
+            });
+        let Some((i, head, mut body)) = matched else {
+            break;
+        };
+        let Some((value, y, _)) = assembled(items, &body, depth) else {
+            break;
+        };
+        let bar = items[i].clone();
+        body.push(i);
+        body.extend(head);
+        body.sort_unstable();
+        take(items, &body);
+        let (command, symbol) = if head.is_some() {
+            ("overrightarrow", "→")
+        } else {
+            ("overline", "¯")
+        };
+        items.push(bar.clone().fold(bar.end, y, value.accent(command, symbol)));
+    }
+}
+
+fn fold_fractions(items: &mut Vec<Glyph>, depth: usize) {
+    loop {
+        let best = items
+            .iter()
+            .enumerate()
+            .filter(|(_, g)| g.is_rule())
+            .filter_map(|(i, bar)| {
+                let mut above = Vec::new();
+                let mut below = Vec::new();
+                for (j, g) in items.iter().enumerate() {
+                    if g.is_rule()
+                        || g.text == "▸"
+                        || g.centre() < bar.x - bar.size * 0.10
+                        || g.centre() > bar.end + bar.size * 0.10
+                    {
+                        continue;
+                    }
+                    let dy = g.y - bar.rule_y();
+                    if (bar.size * 0.04..=bar.size * 1.17).contains(&dy) {
+                        above.push(j);
+                    } else if (-bar.size * 1.63..=-bar.size * 0.52).contains(&dy) {
+                        below.push(j);
+                    }
+                }
+                (!above.is_empty() && !below.is_empty()).then_some((i, above, below))
+            })
+            .min_by(|a, b| {
+                let width = |i: usize| items[i].end - items[i].x;
+                width(a.0).total_cmp(&width(b.0))
+            });
+        let Some((i, above, below)) = best else { break };
+        let Some((num, _, _)) = assembled(items, &above, depth) else {
+            break;
+        };
+        let Some((den, _, _)) = assembled(items, &below, depth) else {
+            break;
+        };
+        let bar = items[i].clone();
+        let mut consumed: Vec<_> = above.into_iter().chain(below).chain([i]).collect();
+        consumed.sort_unstable();
+        take(items, &consumed);
+        let baseline = bar.fraction_baseline();
+        items.push(
+            bar.clone()
+                .fold(bar.end, baseline, Formula::fraction(num, den)),
+        );
+    }
+}
+
+fn command(word: &str) -> Option<&'static str> {
+    Some(match word {
+        "lim" => "\\lim",
+        "sin" => "\\sin",
+        "cos" => "\\cos",
+        "tan" => "\\tan",
+        "log" => "\\log",
+        "ln" => "\\ln",
+        "max" => "\\max",
+        "min" => "\\min",
+        "sup" => "\\sup",
+        "inf" => "\\inf",
+        "det" => "\\det",
+        "gcd" => "\\gcd",
+        "exp" => "\\exp",
+        "mod" => "\\bmod",
+        _ => return None,
+    })
+}
+
+fn fold_words(items: &mut Vec<Glyph>) {
+    // A subscript may be between the letters in x order. Follow the baseline
+    // when joining the individually positioned roman letters of an operator.
     let mut i = 0;
     while i < items.len() {
-        if !items[i].text().contains('√') {
+        let first = &items[i];
+        if first.text.len() != 1 || !first.text.as_bytes()[0].is_ascii_lowercase() {
             i += 1;
             continue;
         }
-        let sign = items[i].clone();
-        // Split the sign glyph into the text before the radical, an optional
-        // index carried as a superscript and the radical body.
-        let mut prefix = String::new();
-        let mut index = String::new();
-        let mut done = false;
-        for s in &sign.segments {
-            if done {
-                continue;
+        let mut word = first.text.clone();
+        let mut letters = vec![i];
+        let mut end = first.end;
+        for (j, g) in items.iter().enumerate().skip(i + 1) {
+            if g.x - end > first.size * 0.17 {
+                break;
             }
-            if let Some(at) = s.text.find('√') {
-                prefix.push_str(&s.text[..at]);
-                done = true;
-            } else if s.script == Some(Script::Sup) {
-                index.push_str(s.text.trim());
-            } else if s.script.is_none() {
-                prefix.push_str(&s.text);
-            }
-        }
-        // The stretched drawing glyph can leave dashes around the radical sign.
-        let prefix = prefix
-            .trim_start_matches(['-', '−', '─', ' '])
-            .to_string();
-        let overline = items.iter().enumerate().position(|(j, g)| {
-            j != i
-                && g.is_rule()
-                && g.x >= sign.end - sign.size * 0.5
-                && g.x <= sign.end + sign.size * 2.
-                && g.y > sign.y + sign.size * 0.15
-                && g.y < sign.y + sign.size * 1.6
-        });
-        let (start, end) = match overline.map(|j| items[j].clone()) {
-            Some(bar) => (bar.x, bar.end),
-            None => (sign.end - sign.size * 0.2, sign.end + sign.size * 2.4),
-        };
-        let mut radicand = Vec::new();
-        let mut consumed = Vec::new();
-        for (j, g) in items.iter().enumerate() {
-            if j == i {
-                continue;
-            }
-            if Some(j) == overline {
-                consumed.push(j);
-                continue;
-            }
-            let overlap = (g.end.min(end) - g.x.max(start)).max(0.);
-            let centre = (g.x + g.end) / 2.;
-            let near = centre >= start - sign.size * 0.5 && centre <= end + sign.size * 1.5;
-            if (overlap >= g.width() * 0.45 || near) && (g.y - sign.y).abs() <= sign.size * 3.
+            if (g.y - first.y).abs() > first.size * 0.11
+                || (g.size - first.size).abs() > first.size * 0.1
             {
-                radicand.push(g.clone());
-                consumed.push(j);
+                continue;
+            }
+            if g.text.len() != 1 || !g.text.as_bytes()[0].is_ascii_lowercase() {
+                break;
+            }
+            word.push_str(&g.text);
+            letters.push(j);
+            end = g.end;
+            if command(&word).is_some() {
+                break;
             }
         }
-        let body = assemble(&radicand, depth + 1);
-        let index = if index.is_empty() {
-            String::new()
-        } else {
-            format!("[{index}]")
-        };
-        let latex = format!("{prefix}\\sqrt{index}{{{body}}}");
-        let mut shift = 0;
-        for &j in &consumed {
-            if j < i {
-                shift += 1;
-            }
+        if command(&word).is_some() {
+            let first = &mut items[i];
+            first.text = word;
+            first.end = end;
+            take(items, &letters[1..]);
         }
-        for j in consumed.into_iter().rev() {
-            items.remove(j);
-        }
-        let at = i - shift;
-        let end = end.max(sign.end);
-        items[at] = Glyph::literal(sign.x, end, sign.y, sign.size, latex);
-        i = at + 1;
+        i += 1;
     }
-    items
 }
 
-// --------------------------------------------------------------- fractions
+fn same_baseline(a: &Glyph, b: &Glyph) -> bool {
+    (a.y - b.y).abs() <= a.size.min(b.size) * 0.135
+}
 
-fn fold_fractions(mut items: Vec<Glyph>, depth: usize) -> Vec<Glyph> {
-    loop {
-        let mut best: Option<(usize, Vec<usize>, Vec<usize>, f32)> = None;
-        for (i, bar) in items.iter().enumerate() {
-            if !bar.is_rule() {
-                continue;
+fn operator_with_limits(g: &Glyph) -> bool {
+    matches!(
+        g.text.as_str(),
+        "lim" | "∑" | "∏" | "max" | "min" | "sup" | "inf"
+    )
+}
+
+fn accepts_script(g: &Glyph) -> bool {
+    g.formula.is_some()
+        || g.text.chars().next().is_some_and(|c| {
+            c.is_alphabetic()
+                || c.is_numeric()
+                || matches!(c, ')' | ']' | '}' | '|' | '∫' | '∑' | '∏' | '∞')
+        })
+}
+
+fn script_base(row: &[Glyph], g: &Glyph) -> Option<usize> {
+    row.iter()
+        .enumerate()
+        .filter_map(|(i, base)| {
+            if !accepts_script(base) || g.size >= base.size * 0.92 {
+                return None;
             }
-            let mut above = Vec::new();
-            let mut below = Vec::new();
-            for (j, g) in items.iter().enumerate() {
-                if j == i || g.is_rule() {
-                    continue;
-                }
-                let overlap = (g.end.min(bar.end) - g.x.max(bar.x)).max(0.);
-                if overlap < g.width().min(bar.width()) * 0.45 {
-                    continue;
-                }
-                if g.y > bar.y + bar.size * 0.2 {
-                    above.push(j);
-                } else if g.y < bar.y - bar.size * 0.2 {
-                    below.push(j);
-                }
-            }
-            if above.is_empty() || below.is_empty() {
-                continue;
-            }
-            let score = (above.len() + below.len()) as f32;
-            if best
-                .as_ref()
-                .is_none_or(|(_, a, b, s)| score > *s || (score == *s && a.len() + b.len() == 0))
+            let gap = g.x - base.end;
+            let centre = g.centre();
+            let operator_limit = operator_with_limits(base)
+                && centre >= base.x - base.size * 0.25
+                && centre <= base.end + base.size * 0.22;
+            if operator_limit {
+                Some((i, -base.size))
+            } else if (-base.size * 0.80..=base.size * 0.62).contains(&gap)
+                && g.x > base.x + base.size * 0.10
             {
-                best = Some((i, above, below, score));
-            }
-        }
-        let Some((i, above, below, _)) = best else {
-            return items;
-        };
-        let num = assemble(
-            &above.iter().map(|&j| items[j].clone()).collect::<Vec<_>>(),
-            depth + 1,
-        );
-        let den = assemble(
-            &below.iter().map(|&j| items[j].clone()).collect::<Vec<_>>(),
-            depth + 1,
-        );
-        let bar = items[i].clone();
-        let (num, sign) = match num.trim_start().strip_prefix('-') {
-            Some(rest) => (rest.trim_start().to_string(), "-".to_string()),
-            None => (num, String::new()),
-        };
-        let latex = format!("{sign}\\frac{{{num}}}{{{den}}}");
-        let mut end = bar.end;
-        for &j in above.iter().chain(below.iter()) {
-            end = end.max(items[j].end);
-        }
-        let mut drop: Vec<usize> = above.into_iter().chain(below).collect();
-        drop.push(i);
-        drop.sort_unstable();
-        for j in drop.into_iter().rev() {
-            items.remove(j);
-        }
-        items.push(Glyph::literal(bar.x, end, bar.y, bar.size, latex));
-    }
-}
-
-// ------------------------------------------------------------------ linear
-
-fn dist(g: &Glyph, x: f32) -> f32 {
-    if x < g.x {
-        g.x - x
-    } else if x > g.end {
-        x - g.end
-    } else {
-        0.
-    }
-}
-
-fn linear(items: &[Glyph], depth: usize) -> String {
-    if items.is_empty() {
-        return String::new();
-    }
-    let Some(main) = items
-        .iter()
-        .max_by(|a, b| a.width().total_cmp(&b.width()).then_with(|| a.size.total_cmp(&b.size)))
-    else {
-        return String::new();
-    };
-    let main_y = main.y;
-    let main_size = main.size;
-    let mut row: Vec<Glyph> = Vec::new();
-    let mut above: Vec<Glyph> = Vec::new();
-    let mut below: Vec<Glyph> = Vec::new();
-    for g in items {
-        let delta = g.y - main_y;
-        // A smaller glyph only shares the row when it sits close to the main
-        // baseline; otherwise it is a raised or lowered script.
-        let tol = (g.size.min(main_size) * 0.45).max(0.8);
-        if delta.abs() <= tol {
-            row.push(g.clone());
-        } else if delta > 0. {
-            above.push(g.clone());
-        } else {
-            below.push(g.clone());
-        }
-    }
-    row.sort_by(|a, b| a.x.total_cmp(&b.x));
-    above.sort_by(|a, b| a.x.total_cmp(&b.x));
-    below.sort_by(|a, b| a.x.total_cmp(&b.x));
-    let mut sup: Vec<Vec<usize>> = vec![Vec::new(); row.len()];
-    let mut sub: Vec<Vec<usize>> = vec![Vec::new(); row.len()];
-    for (k, g) in above.iter().enumerate() {
-        let centre = (g.x + g.end) / 2.;
-        let nearest = row
-            .iter()
-            .enumerate()
-            .min_by(|(_, a), (_, b)| dist(a, centre).total_cmp(&dist(b, centre)));
-        if let Some((i, base)) = nearest
-            && dist(base, centre) <= base.size * 1.5
-        {
-            sup[i].push(k);
-        }
-    }
-    for (k, g) in below.iter().enumerate() {
-        let centre = (g.x + g.end) / 2.;
-        let nearest = row
-            .iter()
-            .enumerate()
-            .min_by(|(_, a), (_, b)| dist(a, centre).total_cmp(&dist(b, centre)));
-        if let Some((i, base)) = nearest
-            && dist(base, centre) <= base.size * 1.5
-        {
-            sub[i].push(k);
-        }
-    }
-    let mut out = String::new();
-    for (i, g) in row.iter().enumerate() {
-        let mut piece = g.clone();
-        if let Some(&k) = sup[i].first() {
-            let at = above[k].x;
-            if at > g.x + g.width() * 0.35 && at < g.end {
-                let (left, right) = split_at(g, at);
-                out.push_str(&segments_latex(&left));
-                piece = right;
-            }
-        }
-        out.push_str(&segments_latex(&piece));
-        if !sup[i].is_empty() {
-            let group: Vec<Glyph> = sup[i].iter().map(|&k| above[k].clone()).collect();
-            let body = assemble(&group, depth + 1);
-            let body = body.trim();
-            if !body.is_empty() {
-                out.push_str(&format!("^{{{body}}}"));
-            }
-        }
-        if !sub[i].is_empty() {
-            let group: Vec<Glyph> = sub[i].iter().map(|&k| below[k].clone()).collect();
-            let body = assemble(&group, depth + 1);
-            let body = body.trim();
-            if !body.is_empty() {
-                out.push_str(&format!("_{{{body}}}"));
-            }
-        }
-        out.push(' ');
-    }
-    out
-}
-
-fn split_at(g: &Glyph, x: f32) -> (Glyph, Glyph) {
-    let mut left = Glyph {
-        x: g.x,
-        end: x,
-        y: g.y,
-        size: g.size,
-        segments: Vec::new(),
-    };
-    let mut right = Glyph {
-        x,
-        end: g.end,
-        y: g.y,
-        size: g.size,
-        segments: Vec::new(),
-    };
-    let mut cursor = g.x;
-    for s in &g.segments {
-        let mut front = String::new();
-        let mut back = String::new();
-        for c in s.text.chars() {
-            let width = char_width(c, g.size);
-            if cursor + width * 0.5 <= x {
-                front.push(c);
+                Some((i, gap.abs() + if gap < 0. { base.size * 0.10 } else { 0. }))
             } else {
-                back.push(c);
+                None
             }
-            cursor += width;
-        }
-        if !front.is_empty() {
-            left.segments.push(Segment {
-                text: front,
-                script: s.script,
-                latex: s.latex,
-            });
-        }
-        if !back.is_empty() {
-            right.segments.push(Segment {
-                text: back,
-                script: s.script,
-                latex: s.latex,
-            });
-        }
-    }
-    (left, right)
+        })
+        .min_by(|(_, a), (_, b)| a.total_cmp(b))
+        .map(|(i, _)| i)
 }
 
-fn char_width(c: char, size: f32) -> f32 {
-    let factor = match c {
-        ' ' | '\t' => 0.25,
-        'i' | 'l' | 'I' | 'j' | '!' | '.' | ',' | ':' | ';' | '\'' => 0.26,
-        'm' | 'w' | 'M' | 'W' => 0.82,
-        c if c.is_ascii_digit() || c.is_ascii_uppercase() => 0.6,
-        c if c.is_alphabetic() && !c.is_ascii() => 1.,
-        _ => 0.5,
-    };
-    factor * size
-}
-
-fn segments_latex(g: &Glyph) -> String {
-    let mut out = String::new();
-    for s in &g.segments {
-        let body = if s.latex {
-            s.text.clone()
+fn linear(items: Vec<Glyph>, depth: usize) -> Option<(Formula, f32, f32)> {
+    let baseline = items
+        .iter()
+        .filter(|g| {
+            !matches!(
+                g.text.as_str(),
+                "(" | ")" | "{" | "}" | "|" | "[" | "]" | "∫" | "∑" | "∏"
+            )
+        })
+        .max_by_key(|g| {
+            let aligned = items
+                .iter()
+                .filter(|o| same_baseline(g, o) && o.size >= g.size * 0.86)
+                .count();
+            // A long limit or exponent can contain more glyphs than its base.
+            (g.size.log2() * 16.).round() as i32 + aligned.min(8) as i32
+        })
+        .or_else(|| items.iter().max_by(|a, b| a.size.total_cmp(&b.size)))?;
+    let (y, size) = (baseline.y, baseline.size);
+    let mut row = Vec::new();
+    let mut raised = Vec::new();
+    let mut lowered = Vec::new();
+    for g in items {
+        let dy = g.y - y;
+        let delimiter = matches!(
+            g.text.as_str(),
+            "(" | ")" | "{" | "}" | "|" | "[" | "]" | "∫" | "∑" | "∏"
+        );
+        if dy.abs() <= size.min(g.size) * 0.135
+            || delimiter && g.size >= size * 0.90 && dy.abs() <= g.size * 0.70
+            || depth >= 12
+        {
+            row.push(g);
+        } else if dy > 0. {
+            raised.push(g);
         } else {
-            symbols(s.text.trim())
+            lowered.push(g);
+        }
+    }
+    let mut scripts = vec![(Vec::new(), Vec::new()); row.len()];
+    let mut loose = Vec::new();
+    for (upper, parts) in [(true, raised), (false, lowered)] {
+        for group in parts.chunk_by(|a, b| {
+            (b.x - a.end) <= a.size.max(b.size) * 0.57
+                && (a.y - b.y).abs() <= a.size.max(b.size) * 0.48
+        }) {
+            if let Some(i) = script_base(&row, &group[0]) {
+                let target = if upper {
+                    &mut scripts[i].1
+                } else {
+                    &mut scripts[i].0
+                };
+                target.extend_from_slice(group);
+            } else {
+                loose.extend(group.iter().cloned().map(|g| (g, (Vec::new(), Vec::new()))));
+            }
+        }
+    }
+    let mut row: Vec<_> = row.into_iter().zip(scripts).chain(loose).collect();
+    row.sort_by(|(a, _), (b, _)| a.x.total_cmp(&b.x));
+    let mut body = Formula::default();
+    for (g, (sub, sup)) in row {
+        let limits = operator_with_limits(&g);
+        let base = g.formula.unwrap_or_else(|| atom(&g.text));
+        let script =
+            |glyphs| assemble(glyphs, depth + 1).map_or_else(Formula::default, |(f, _, _)| f);
+        body.append(base.scripts(script(sub), script(sup), limits));
+    }
+    Some((body, y, size))
+}
+
+fn atom(text: &str) -> Formula {
+    if let Some(cmd) = command(text) {
+        return Formula {
+            latex: cmd.into(),
+            mathml: format!("<mo>{text}</mo>"),
         };
-        match s.script {
-            Some(Script::Sup) => out.push_str(&format!("^{{{body}}}")),
-            Some(Script::Sub) => out.push_str(&format!("_{{{body}}}")),
-            None => out.push_str(&body),
-        }
     }
-    out
-}
-
-// ----------------------------------------------------------------- symbols
-
-fn symbols(text: &str) -> String {
-    let mut out = String::new();
-    let mut word = String::new();
-    for c in text.chars() {
-        if c.is_ascii_alphabetic() {
-            word.push(c);
-            continue;
-        }
-        flush_word(&mut word, &mut out);
-        match char_latex(c) {
-            Some(command) => out.push_str(command),
-            None => out.push_str(&escape_char(c)),
-        }
+    let mut body = Formula::default();
+    for c in text.chars().filter(|c| !c.is_whitespace()) {
+        let latex = match c {
+            '{' | '}' | '%' | '#' | '&' | '$' | '_' => format!("\\{c}"),
+            '\\' => "\\backslash".into(),
+            '~' => "\\sim".into(),
+            _ => char_latex(c).map_or_else(|| c.to_string(), |s| s.trim_end().to_string()),
+        };
+        let tag = if c.is_ascii_digit() {
+            "mn"
+        } else if c.is_alphabetic() {
+            "mi"
+        } else {
+            "mo"
+        };
+        let mathml = format!("<{tag}>{}</{tag}>", escape(&c.to_string()));
+        body.append(Formula { latex, mathml });
     }
-    flush_word(&mut word, &mut out);
-    out
-}
-
-fn flush_word(word: &mut String, out: &mut String) {
-    if word.is_empty() {
-        return;
-    }
-    let name = std::mem::take(word);
-    let command = match name.as_str() {
-        "lim" => Some("\\lim "),
-        "sin" => Some("\\sin "),
-        "cos" => Some("\\cos "),
-        "tan" => Some("\\tan "),
-        "log" => Some("\\log "),
-        "ln" => Some("\\ln "),
-        "max" => Some("\\max "),
-        "min" => Some("\\min "),
-        "sup" => Some("\\sup "),
-        "inf" => Some("\\inf "),
-        "det" => Some("\\det "),
-        "gcd" => Some("\\gcd "),
-        "exp" => Some("\\exp "),
-        "mod" => Some("\\bmod "),
-        _ => None,
-    };
-    match command {
-        Some(command) => out.push_str(command),
-        None => out.push_str(&name),
-    }
-}
-
-fn escape_char(c: char) -> String {
-    match c {
-        '{' | '}' | '%' | '#' | '&' | '$' => format!("\\{c}"),
-        '\\' => "\\backslash ".into(),
-        '~' => "\\sim ".into(),
-        '\u{a0}' => " ".into(),
-        c => c.to_string(),
-    }
+    body
 }
 
 fn char_latex(c: char) -> Option<&'static str> {
@@ -597,105 +741,4 @@ fn char_latex(c: char) -> Option<&'static str> {
         'Ω' => "\\Omega ",
         _ => return None,
     })
-}
-
-fn tidy(text: &str) -> String {
-    let mut out = String::new();
-    let mut space = false;
-    for c in text.chars() {
-        if c.is_whitespace() {
-            space = !out.is_empty();
-            continue;
-        }
-        if space {
-            out.push(' ');
-            space = false;
-        }
-        out.push(c);
-    }
-    out
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn glyph(x: f32, end: f32, y: f32, size: f32, text: &str) -> Glyph {
-        Glyph::new(x, end, y, size, text)
-    }
-
-    fn squash(text: &str) -> String {
-        text.chars().filter(|c| !c.is_whitespace()).collect()
-    }
-
-    #[test]
-    fn fraction_under_a_limit() {
-        let glyphs = vec![
-            glyph(285.3, 380.0, 557.51, 10.98, "f(1+h)− f(1)"),
-            glyph(263.8, 290.0, 549.54, 13.2, "lim"),
-            glyph(283.7, 355.7, 546.84, 10.98, "────"),
-            glyph(316.7, 322.0, 543.0, 10.98, "h"),
-            glyph(264.4, 285.0, 540.9, 7.5, "h→0"),
-        ];
-        let latex = to_latex(&glyphs).unwrap();
-        assert_eq!(squash(&latex), "\\lim_{h\\to0}\\frac{f(1+h)-f(1)}{h}");
-    }
-
-    #[test]
-    fn radical_index_and_fraction_exponent() {
-        let mut sign = Glyph::new(87.9, 117.0, 896.2, 13.0, "1.");
-        sign.segments.push(Segment {
-            text: "3".into(),
-            script: Some(Script::Sup),
-            latex: false,
-        });
-        sign.segments.push(Segment {
-            text: "√".into(),
-            script: None,
-            latex: false,
-        });
-        let glyphs = vec![
-            glyph(157.8, 160.0, 909.96, 7.5, "1"),
-            glyph(156.7, 167.0, 902.82, 7.5, "───"),
-            glyph(157.8, 160.0, 900.18, 7.5, "3"),
-            glyph(117.0, 160.0, 898.92, 10.98, "────"),
-            sign,
-            glyph(117.18, 160.0, 895.32, 10.98, "32 × 4"),
-            glyph(148.92, 152.0, 905.46, 7.5, "−"),
-        ];
-        let latex = to_latex(&glyphs).unwrap();
-        assert_eq!(
-            squash(&latex),
-            "1.\\sqrt[3]{32\\times4^{-\\frac{1}{3}}}"
-        );
-    }
-
-    #[test]
-    fn simple_superscript_attaches_to_the_base() {
-        let glyphs = vec![
-            glyph(10.0, 16.0, 100.0, 12.0, "x"),
-            glyph(16.4, 20.0, 104.0, 8.0, "2"),
-        ];
-        assert_eq!(squash(&to_latex(&glyphs).unwrap()), "x^{2}");
-    }
-
-    #[test]
-    fn subscript_attaches_to_the_base() {
-        let glyphs = vec![
-            glyph(10.0, 16.0, 100.0, 12.0, "a"),
-            glyph(16.4, 20.0, 96.0, 8.0, "n"),
-        ];
-        assert_eq!(squash(&to_latex(&glyphs).unwrap()), "a_{n}");
-    }
-
-    #[test]
-    fn plain_glyphs_stay_text() {
-        let glyphs = vec![glyph(10.0, 20.0, 100.0, 11.0, "3x+1")];
-        assert_eq!(squash(&to_latex(&glyphs).unwrap()), "3x+1");
-    }
-
-    #[test]
-    fn empty_input_is_rejected() {
-        assert!(to_latex(&[]).is_none());
-    }
 }

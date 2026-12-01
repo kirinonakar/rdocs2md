@@ -47,12 +47,14 @@ fn rtf_groups_codepages_unicode_fields_and_table() {
 #[test]
 fn ods_repeats_formulas_spans_and_modes() {
     let content = r#"<document><body><spreadsheet><table name="예시"><table-row><table-cell number-columns-spanned="2"><p>자료</p></table-cell><covered-table-cell/></table-row><table-row number-rows-repeated="2"><table-cell number-columns-repeated="2" formula="of:=1+1" value="2"><p>2</p></table-cell></table-row></table></spreadsheet></body></document>"#;
-    let d = convert(
+    let d = convert_sheets(
         &package(&[
             ("mimetype", "application/vnd.oasis.opendocument.spreadsheet"),
             ("content.xml", content),
         ]),
         false,
+        None,
+        &["ignored on ODS".into()],
     )
     .unwrap();
     let Block::Table { rows } = &d.sections[0].blocks[0] else {
@@ -233,6 +235,105 @@ fn pdf_with_pages(contents: &[&str]) -> Vec<u8> {
     let mut bytes = Vec::new();
     pdf.save_to(&mut bytes).unwrap();
     bytes
+}
+
+#[test]
+fn pdf_hwp_math_preserves_root_extent_and_nested_fraction_scripts() {
+    use lopdf::{Document as Pdf, Stream, dictionary};
+    let input = pdf_with_pages(&[r"
+BT /F 12 Tf 1 0 0 1 70 176 Tm (1.) Tj
+/M 1 Tf
+11.04 0 0 12 106.68 176.16 Tm <0155> Tj
+24.72 0 0 10.98 117 178.92 Tm <0166> Tj
+11.04 0 0 10.98 117.18 175.32 Tm [<012F012E> -429 <00B9> -221 <0130>] TJ
+7.44 0 0 7.5 148.92 185.46 Tm <013F> Tj
+12 0 0 7.5 156.72 182.82 Tm <0166> Tj
+7.44 0 0 7.5 157.8 180.18 Tm <012F> Tj
+7.44 0 0 7.5 157.8 189.96 Tm <012D> Tj
+6 0 0 6 109.14 180.78 Tm <012F> Tj
+/F 12 Tf 1 0 0 1 165 176 Tm (next) Tj ET
+121 100 30 0.42 re f
+BT /M 1 Tf 11 0 0 11 133 107 Tm <012D> Tj
+11 0 0 11 133 91 Tm <012E> Tj ET
+"]);
+    let mut pdf = Pdf::load_mem(&input).unwrap();
+    let cmap = pdf.add_object(Stream::new(
+        dictionary! {},
+        br"/CIDInit /ProcSet findresource begin
+12 dict begin begincmap
+/CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> def
+/CMapName /TestMath def
+/CMapType 2 def
+1 begincodespacerange <0000> <FFFF> endcodespacerange
+4 beginbfrange
+<012D> <0130> <E034>
+<0155> <0155> <E05C>
+<0166> <0166> <E06D>
+<013F> <013F> <E046>
+endbfrange
+1 beginbfchar <00B9> <00D7> endbfchar
+endcmap CMapName currentdict /CMap defineresource pop end end"
+            .to_vec(),
+    ));
+    let cid = pdf.add_object(dictionary! {
+        "Type"=>"Font", "Subtype"=>"CIDFontType2", "BaseFont"=>"HyhwpEQ", "DW"=>500,
+        "W"=>vec![185.into(), vec![812.into()].into(), 319.into(), vec![756.into()].into()]
+    });
+    let math = pdf.add_object(dictionary! {
+        "Type"=>"Font", "Subtype"=>"Type0", "BaseFont"=>"HyhwpEQ",
+        "Encoding"=>"Identity-H", "DescendantFonts"=>vec![lopdf::Object::Reference(cid)],
+        "ToUnicode"=>cmap
+    });
+    let id = pdf.get_pages()[&1];
+    let fonts = pdf
+        .get_object_mut(id)
+        .unwrap()
+        .as_dict_mut()
+        .unwrap()
+        .get_mut(b"Resources")
+        .unwrap()
+        .as_dict_mut()
+        .unwrap()
+        .get_mut(b"Font")
+        .unwrap()
+        .as_dict_mut()
+        .unwrap();
+    fonts.set("M", math);
+    let mut bytes = Vec::new();
+    pdf.save_to(&mut bytes).unwrap();
+    let doc = convert(&bytes, false).unwrap();
+    let markdown = md(&doc);
+    assert!(
+        markdown.contains(r"$\sqrt[3]{32}\times4^{-\frac{1}{3}}$"),
+        "{markdown}"
+    );
+    assert!(markdown.contains(r"$\frac{1}{2}$"), "{markdown}");
+    let html = render(&doc, "html", "hybrid", &Properties::new()).unwrap();
+    assert!(html.contains("<mroot>") && html.contains("<msup>"));
+    assert_eq!(html.matches("<mfrac>").count(), 2);
+}
+
+#[cfg(windows)]
+#[test]
+fn pdf_document_html_embeds_only_selected_source_pages() {
+    let bytes = pdf_with_pages(&[
+        "BT /F 12 Tf 1 0 0 1 40 110 Tm (Unselected page) Tj ET",
+        "BT /F 12 Tf 1 0 0 1 40 110 Tm (Selected page) Tj ET 30 30 200 60 re S",
+    ]);
+    let doc = convert_range(&bytes, true, Some("2")).unwrap();
+    let html = render_with_layout(
+        &doc,
+        "html",
+        "hybrid",
+        HtmlLayout::Document,
+        &Properties::new(),
+    )
+    .unwrap();
+    assert_eq!(html.matches("data:image/png;base64,iVBOR").count(), 1);
+    assert!(html.contains("alt=\"PDF page 2\""));
+    assert!(html.contains("<summary>Page text</summary>"));
+    assert!(html.contains("Selected page"));
+    assert!(!html.contains("Unselected page"));
 }
 
 #[test]

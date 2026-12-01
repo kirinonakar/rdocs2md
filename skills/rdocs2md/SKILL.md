@@ -22,11 +22,12 @@ rdocs2md "book.xlsx" --format csv --sheet "Sales" -o "sales.csv"
 | `-o` / `--output PATH`, `--out-dir DIR` | Save a single file or write a batch to a directory. |
 | `--format FORMAT` | `md` (default), `html`, `json`, or `csv` for XLS/XLSX/ODS. Select one sheet for plain CSV. |
 | `--mode MODE` | Markdown rendering. `semantic` favors structure, `hybrid` (default) uses HTML for vertical or RTL text, and `layout` retains spacing and placement where supported. |
-| `--layout flow\|document` | HTML only. `flow` is the default. `document` emits paper-style pages for document viewers. |
+| `--layout flow\|document` | HTML defaults to `flow`. `document` emits paper-style pages for document viewers. Markdown ignores this option. |
 | `--pages RANGE` | Select 1-based inclusive units, e.g. `1-3,5`. Aliases are `--slides`, `--sheets`, `--chapters`, and `--range`. |
-| `--sheet NAME_OR_NUMBER` | Repeatable workbook sheet filter by title or 1-based number. Applies after the range. |
+| `--sheet NAME_OR_NUMBER` | Repeatable XLS/XLSX sheet filter by title or 1-based number. Applies after the range. Use `--range` for ODS sheet numbers. |
 | `--json PATH` | Also save the structured document as JSON. Use a directory for a batch. |
 | `--extract-images`, `--image-dir DIR` | Save separate images. `--image-dir` sets the destination and implies extraction. |
+| `--no-extract-images` | Disable separate image files and ignore `--image-dir`. |
 | `--include-images` | Keep images embedded in HTML when exporting copies. HTML embeds supported images by default. |
 | `-r` / `--recursive` | Include subdirectories when scanning folders or globs. |
 | `-j` / `--jobs N`, `--max-inflight-bytes SIZE` | Batch workers (1–64, default CPU count) and concurrent input-byte budget (default 1 GiB, `0` disables). |

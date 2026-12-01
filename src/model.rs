@@ -81,6 +81,9 @@ pub struct Document {
     pub warnings: Vec<String>,
     #[serde(skip)]
     pub assets: BTreeMap<String, Vec<u8>>,
+    #[serde(skip)]
+    #[doc(hidden)]
+    pub pdf_source: Option<Vec<u8>>,
 }
 impl Document {
     pub fn new(format: &str) -> Self {
@@ -106,21 +109,14 @@ impl Document {
         self.retain_sections(Some(&SectionRange::parse(range)?))
     }
 
-    /// Keep only the selected workbook sheets. Titles match ASCII
+    /// Keep only the selected sheets in XLS and XLSX workbooks. Titles match ASCII
     /// case-insensitively, because workbook titles are unique that way, and take
     /// precedence; any other selector is read as a 1-based workbook sheet
     /// number, so `1` is the first sheet. The stored 1-based `index` stays valid
     /// for the sheets that remain.
     pub fn select_sheets(&mut self, selectors: &[String]) -> Result<()> {
-        if selectors.is_empty() {
+        if selectors.is_empty() || !matches!(self.format.as_str(), "xls" | "xlsx") {
             return Ok(());
-        }
-        if !matches!(self.format.as_str(), "xls" | "xlsx" | "ods") {
-            return Err(format!(
-                "sheet selection supports xls, xlsx and ods workbooks, not {}",
-                self.format
-            )
-            .into());
         }
         let titles: Vec<&str> = self.sections.iter().map(|s| s.title.as_str()).collect();
         let mut keep = vec![false; titles.len()];
@@ -513,7 +509,7 @@ pub struct Run {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mathml: Option<String>,
     /// LaTeX for a formula, either supplied by the parser or reconstructed
-    /// from page geometry. Rendered as `$...$` in Markdown and `\(...\)` in HTML.
+    /// from page geometry. Rendered as `$...$` in Markdown.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub latex: Option<String>,
     pub text: String,
@@ -581,7 +577,7 @@ impl Run {
     }
 }
 pub fn push_run(out: &mut Vec<Run>, run: Run) {
-    if !run.page_break && run.image.is_none() && run.mathml.is_none() {
+    if !run.page_break && run.image.is_none() && run.mathml.is_none() && run.latex.is_none() {
         if run.text.is_empty() {
             return;
         }
@@ -589,6 +585,7 @@ pub fn push_run(out: &mut Vec<Run>, run: Run) {
             && !prev.page_break
             && prev.image.is_none()
             && prev.mathml.is_none()
+            && prev.latex.is_none()
             && prev.style == run.style
             && prev.link == run.link
             && prev.visibility_flags == run.visibility_flags

@@ -107,13 +107,12 @@ fn definitions(root: &Path, allow_outside_root: bool) -> Vec<Value> {
                 "description":"CSV requires XLS, XLSX or ODS."
             });
             props["mode"] = json!({"type":"string","enum":["semantic","hybrid","layout"]});
-            props["layout"] = json!({"type":"string","enum":["flow","document"],"default":"flow","description":"Page layout for HTML output."});
-            props["extract_images"] = json!({"type":"boolean"});
+            props["layout"] = json!({"type":"string","default":"flow","description":"Use flow or document for HTML page layout. Markdown ignores this option."});
+            props["extract_images"] = json!({"type":"boolean","description":"Save separate image files. If false, image_dir is ignored."});
             props["include_images"] = json!({"type":"boolean","description":"Keep images embedded in HTML when exporting copies."});
-            props["image_dir"] =
-                json!({"type":"string","description":"Export images here. Parent must exist."});
+            props["image_dir"] = json!({"type":"string","description":"Export images here unless extract_images is false. Parent must exist."});
             props["range"] = json!({"type":"string","description":RANGE_HINT});
-            props["sheet"] = json!({"type":"string","minLength":1,"description":"Workbook sheet title or 1-based number."});
+            props["sheet"] = json!({"type":"string","description":"XLS/XLSX sheet title or 1-based number. Ignored for other input formats."});
             if name != "convert_documents" {
                 props["output_path"] = json!({"type":"string","description":"New file with extension matching format."});
             }
@@ -410,6 +409,8 @@ struct Conversion<'a> {
     layout: HtmlLayout,
     range: Option<&'a str>,
     sheet: Option<&'a str>,
+    extract_images: bool,
+    image_dir: Option<&'a str>,
     inline_images: bool,
 }
 
@@ -587,9 +588,9 @@ fn convert_batch(
             .map(|path| fs::metadata(path).map_or(0, |m| m.len()))
             .collect();
         let out_dir = access.directory(args["output_dir"].as_str().ok_or("missing output_dir")?)?;
-        let image_parent = if let Some(dir) = args["image_dir"].as_str() {
+        let image_parent = if let Some(dir) = conversion.image_dir {
             Some(access.directory(dir)?)
-        } else if args["extract_images"].as_bool().unwrap_or(false) {
+        } else if conversion.extract_images {
             Some(out_dir.clone())
         } else {
             None
@@ -606,7 +607,7 @@ fn convert_batch(
                 .as_ref()
                 .map(|parent| {
                     let mut name = stem.clone();
-                    if args["image_dir"].is_null() {
+                    if conversion.image_dir.is_none() {
                         name.push("_images");
                     }
                     let path = parent.join(name);
@@ -693,12 +694,16 @@ fn call(
     limits::check()?;
     let text = |k: &str| args.get(k).and_then(Value::as_str);
     let format = text("format").unwrap_or("md");
+    let extract_images = args["extract_images"].as_bool();
+    let image_dir = text("image_dir").filter(|_| extract_images != Some(false));
     let conversion = Conversion {
         format,
         mode: text("mode").unwrap_or("hybrid"),
         layout: HtmlLayout::parse(text("layout"), format)?,
         range: text("range"),
         sheet: text("sheet"),
+        extract_images: extract_images.unwrap_or(image_dir.is_some()),
+        image_dir,
         // Inlining only applies to HTML; other formats keep plain file links.
         inline_images: format == "html" && args["include_images"].as_bool().unwrap_or(false),
     };
@@ -749,15 +754,13 @@ fn call(
     let out = text("output_path")
         .map(|p| access.local(p, true))
         .transpose()?;
-    let extract_images =
-        args["extract_images"].as_bool().unwrap_or(false) || text("image_dir").is_some();
     let mut dir = None;
-    if extract_images {
+    if conversion.extract_images {
         let default_dir = format!(
             "{}_images",
             input.file_stem().unwrap_or_default().to_string_lossy()
         );
-        dir = Some(access.local(text("image_dir").unwrap_or(&default_dir), true)?);
+        dir = Some(access.local(conversion.image_dir.unwrap_or(&default_dir), true)?);
     }
     if let Some(out) = &out {
         conversion.validate_output(out)?;
