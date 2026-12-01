@@ -1,5 +1,63 @@
-use crate::model::Result;
-use std::io::Write;
+use crate::model::{PART_LIMIT, Result};
+use std::io::{Cursor, Write};
+use tiff::{
+    ColorType,
+    decoder::{Decoder, Limits},
+    tags::{ExtraSamples, SampleFormat, Tag},
+};
+
+pub(crate) fn tiff_png(bytes: &[u8]) -> Result<Vec<u8>> {
+    let mut limits = Limits::default();
+    limits.decoding_buffer_size = PART_LIMIT;
+    limits.intermediate_buffer_size = PART_LIMIT;
+    let mut decoder = Decoder::new(Cursor::new(bytes))?.with_limits(limits);
+    let (width, height) = decoder.dimensions()?;
+    let channels = match decoder.colortype()? {
+        ColorType::Gray(8) => 1,
+        ColorType::RGB(8) => 3,
+        ColorType::RGBA(8) => 4,
+        _ => return Err("unsupported TIFF color type".into()),
+    };
+    if decoder
+        .find_tag_unsigned::<u16>(Tag::Orientation)?
+        .unwrap_or(1)
+        != 1
+        || decoder
+            .find_tag_unsigned::<u16>(Tag::PlanarConfiguration)?
+            .unwrap_or(1)
+            != 1
+    {
+        return Err("unsupported TIFF orientation or planar configuration".into());
+    }
+    let (width, height) = (width as usize, height as usize);
+    let len = width
+        .checked_mul(height)
+        .and_then(|area| area.checked_mul(channels))
+        .filter(|size| (1..=PART_LIMIT).contains(size))
+        .ok_or("TIFF pixel buffer exceeds limit")?;
+    let layout = decoder.image_buffer_layout()?;
+    if layout.sample_format != SampleFormat::Uint || layout.complete_len != len {
+        return Err("unexpected TIFF pixel buffer layout".into());
+    }
+    let mut pixels = vec![0; len];
+    decoder.read_image_bytes(&mut pixels)?;
+    if channels == 4
+        && decoder
+            .find_tag_unsigned_vec::<u16>(Tag::ExtraSamples)?
+            .is_some_and(|samples| samples.first() == Some(&ExtraSamples::AssociatedAlpha.to_u16()))
+    {
+        // PNG stores straight alpha. TIFF may store colors multiplied by alpha.
+        for [r, g, b, a] in pixels.as_chunks_mut::<4>().0 {
+            let alpha = u32::from(*a);
+            if alpha != 0 && alpha != 255 {
+                for channel in [r, g, b] {
+                    *channel = ((u32::from(*channel) * 255 + alpha / 2) / alpha).min(255) as u8;
+                }
+            }
+        }
+    }
+    png(width, height, channels, &pixels)
+}
 
 pub(crate) fn compact_bmp(bytes: &[u8]) -> Result<Option<Vec<u8>>> {
     // Only transcode the uncompressed 24-bit BITMAPINFOHEADER form. Other

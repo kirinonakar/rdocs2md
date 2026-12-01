@@ -973,6 +973,114 @@ fn hwp_keeps_page_breaks_merged_cells_and_nested_answers() {
 }
 
 #[test]
+fn hwp_renders_tiff_cell_backgrounds_and_source_bullets() {
+    fn record(out: &mut Vec<u8>, tag: u32, level: u32, data: &[u8]) {
+        let header = (data.len() as u32) << 20 | level << 10 | tag;
+        out.extend(header.to_le_bytes());
+        out.extend(data);
+    }
+
+    let mut info = Vec::new();
+    record(
+        &mut info,
+        18,
+        0,
+        &[1, 0, 7, 0, 3, 0, b't', 0, b'i', 0, b'f', 0],
+    );
+    let mut border = [0; 46];
+    border[32] = 2;
+    border[36] = 5;
+    border[40] = 1;
+    record(&mut info, 20, 0, &border);
+    let mut bullet = [0; 24];
+    bullet[12] = b'-';
+    record(&mut info, 24, 0, &bullet);
+    let mut shape = [0; 54];
+    shape[3] = 1;
+    shape[2] = 0x80;
+    shape[30] = 1;
+    record(&mut info, 25, 0, &shape);
+
+    let mut body = Vec::new();
+    record(&mut body, 71, 1, b" lbt");
+    let mut table = [0; 18];
+    table[4] = 1;
+    table[6] = 1;
+    record(&mut body, 77, 2, &table);
+    let mut cell = [0; 34];
+    cell[12] = 1;
+    cell[14] = 1;
+    cell[16..20].copy_from_slice(&1200_u32.to_le_bytes());
+    cell[20..24].copy_from_slice(&1500_u32.to_le_bytes());
+    cell[32] = 1;
+    record(&mut body, 72, 2, &cell);
+    record(&mut body, 66, 0, &[0; 12]);
+    let text: Vec<u8> = "Source list item"
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    record(&mut body, 67, 1, &text);
+
+    let mut tiff = Cursor::new(Vec::new());
+    let mut encoder = tiff::encoder::TiffEncoder::new(&mut tiff).unwrap();
+    let mut image = encoder
+        .new_image::<tiff::encoder::colortype::RGBA8>(1, 1)
+        .unwrap();
+    image
+        .encoder()
+        .write_tag(tiff::tags::Tag::ExtraSamples, &[1_u16][..])
+        .unwrap();
+    image.write_data(&[64, 32, 16, 128]).unwrap();
+
+    let mut header = [0; 40];
+    header[..17].copy_from_slice(b"HWP Document File");
+    header[35] = 5;
+    let mut cfb = cfb::CompoundFile::create(Cursor::new(Vec::new())).unwrap();
+    cfb.create_storage("/BodyText").unwrap();
+    cfb.create_storage("/BinData").unwrap();
+    for (path, data) in [
+        ("/FileHeader", header.as_slice()),
+        ("/DocInfo", &info),
+        ("/BodyText/Section0", &body),
+        ("/BinData/BIN0007.tif", tiff.get_ref()),
+    ] {
+        cfb.create_stream(path).unwrap().write_all(data).unwrap();
+    }
+    let input = cfb.into_inner().into_inner();
+    let d = convert(&input, true).unwrap();
+    let png = &d.assets["hwp/1"];
+    assert_eq!(image_ext(png), Some("png"));
+    assert_eq!(&png[16..24], &[0, 0, 0, 1, 0, 0, 0, 1]);
+    let size = u32::from_be_bytes(png[33..37].try_into().unwrap()) as usize;
+    let mut decoder = flate2::read::ZlibDecoder::new(&png[41..41 + size]);
+    let mut pixels = Vec::new();
+    std::io::Read::read_to_end(&mut decoder, &mut pixels).unwrap();
+    assert_eq!(pixels, [0, 128, 64, 32, 128]);
+
+    let embedded = render(&d, "html", "hybrid", &Properties::new()).unwrap();
+    assert!(embedded.contains("background-image:url('data:image/png;base64,"));
+    let links = Properties::from([("hwp/1".into(), "image's.png".into())]);
+    for format in ["html", "md"] {
+        let linked = render(&d, format, "hybrid", &links).unwrap();
+        assert!(linked.contains("background-image:url('image%27s.png')"));
+        assert!(linked.contains("background-size:100% 100%;"));
+        assert!(linked.contains("height:15pt;"));
+        assert!(linked.contains("list-style-type:'- ';"));
+    }
+    assert!(
+        render(&d, "md", "semantic", &Properties::new())
+            .unwrap()
+            .contains("- Source list item")
+    );
+    let without_images = convert(&input, false).unwrap();
+    assert!(
+        !render(&without_images, "html", "hybrid", &Properties::new())
+            .unwrap()
+            .contains("background-image:url(")
+    );
+}
+
+#[test]
 fn html_hwpx_keeps_referenced_cell_border_fill_and_alignment() {
     let input = package(&[
         ("Contents/content.hpf", "<package/>"),

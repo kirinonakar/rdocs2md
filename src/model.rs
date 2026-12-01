@@ -624,6 +624,7 @@ pub fn image_sources(d: &Document) -> std::collections::BTreeSet<String> {
                 Block::Table { rows } => {
                     for c in rows.iter().flatten() {
                         names.extend(c.runs.iter().filter_map(|r| r.image.clone()));
+                        names.extend(c.properties.get("background-image").cloned());
                         visit(&c.blocks, names)
                     }
                 }

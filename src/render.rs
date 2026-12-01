@@ -323,6 +323,12 @@ pub(crate) fn uri(s: &str) -> String {
         .replace('"', "%22")
 }
 
+fn image_source<'a>(links: &'a Properties, key: &str) -> Option<&'a String> {
+    links
+        .get(&output::inline_key(key))
+        .or_else(|| links.get(key))
+}
+
 fn html_image(alt: &str, src: &str, path: &str, layout: &ImageGeometry) -> String {
     let mut style = String::new();
     if let Some(w) = layout.width {
@@ -432,9 +438,7 @@ fn runs(
             };
         }
         if let Some(img) = &r.image
-            && let Some(src) = links
-                .get(&output::inline_key(img))
-                .or_else(|| links.get(img))
+            && let Some(src) = image_source(links, img)
         {
             let alt = r.image_alt.as_deref().unwrap_or(&r.text);
             // An inlined image keeps the extracted file path as `data-path`, so
@@ -784,26 +788,79 @@ fn pptx_shape(out: &mut String, shape: &SlideShape, w: f64, h: f64) -> Result<()
     Ok(())
 }
 
-fn cell_attributes(out: &mut String, props: &Properties, style: TableStyle) -> Result<()> {
+fn cell_background<'a>(props: &Properties, links: &'a Properties) -> Option<&'a String> {
+    props
+        .get("background-image")
+        .and_then(|key| image_source(links, key))
+        .filter(|source| !source.chars().any(char::is_control))
+}
+
+fn cell_attributes(
+    out: &mut String,
+    props: &Properties,
+    links: &Properties,
+    style: TableStyle,
+) -> Result<()> {
+    let background = cell_background(props, links);
     let mut css = Properties::new();
     for (key, value) in props {
         match key.as_str() {
             // HWP rows grow with their contents. In document layout the column
             // grid also owns the widths, including the width of merged cells.
             "border" => continue,
-            "height" if style.is_hwp() => continue,
+            "height" if style.is_hwp() && background.is_none() => continue,
             "width" if style == TableStyle::HwpDocument => continue,
             _ => formatting::box_property(&mut css, key, value),
         }
     }
-    if !css.is_empty() {
+    if !css.is_empty() || background.is_some() {
         out.push_str(" style=\"");
         for (key, value) in css {
             write!(out, "{key}:{value};")?;
         }
+        if let Some(source) = background {
+            let source = uri(source).replace('\'', "%27").replace('\\', "%5C");
+            let (position, size, repeat) =
+                match props.get("background-image-mode").map(String::as_str) {
+                    Some("0") => ("left top", "auto", "repeat"),
+                    Some("1") => ("left top", "auto", "repeat-x"),
+                    Some("2") => ("left bottom", "auto", "repeat-x"),
+                    Some("3") => ("left top", "auto", "repeat-y"),
+                    Some("4") => ("right top", "auto", "repeat-y"),
+                    Some("5") => ("center", "100% 100%", "no-repeat"),
+                    Some("7") => ("center top", "auto", "no-repeat"),
+                    Some("8") => ("center bottom", "auto", "no-repeat"),
+                    Some("9") => ("left center", "auto", "no-repeat"),
+                    Some("10") => ("left top", "auto", "no-repeat"),
+                    Some("11") => ("left bottom", "auto", "no-repeat"),
+                    Some("12") => ("right center", "auto", "no-repeat"),
+                    Some("13") => ("right top", "auto", "no-repeat"),
+                    Some("14") => ("right bottom", "auto", "no-repeat"),
+                    _ => ("center", "auto", "no-repeat"),
+                };
+            write!(
+                out,
+                "background-image:url('{}');background-position:{position};background-size:{size};background-repeat:{repeat};",
+                escape(&source)
+            )?;
+        }
         out.push('"');
     }
+    if let Some(source) = background
+        && let Some(path) = props
+            .get("background-image")
+            .and_then(|key| links.get(key))
+            .filter(|path| *path != source)
+    {
+        write!(out, " data-path=\"{}\"", escape(&uri(path)))?;
+    }
     Ok(())
+}
+
+fn list_marker(props: &Properties) -> Option<char> {
+    let marker = props.get("list-marker")?;
+    let c = marker.chars().next()?;
+    (marker.len() == c.len_utf8() && (structure::is_bullet(c) || c == '-')).then_some(c)
 }
 
 fn paragraph_css(props: &Properties, preserve_space: bool, left: Option<f32>) -> Result<String> {
@@ -862,11 +919,7 @@ fn paragraph_css(props: &Properties, preserve_space: bool, left: Option<f32>) ->
     {
         write!(css, "writing-mode:{writing_mode};")?;
     }
-    if let Some(marker) = props.get("list-marker")
-        && let Some(c) = marker.chars().next()
-        && marker.len() == c.len_utf8()
-        && structure::is_bullet(c)
-    {
+    if let Some(c) = list_marker(props) {
         write!(css, "list-style-type:'{c} ';")?;
     }
     Ok(css)
@@ -944,7 +997,9 @@ impl<'a> HtmlLists<'a> {
             self.close_last(out)?;
         }
         write!(out, "<{tag}")?;
-        if hwp3 {
+        if !list.ordered && !hwp3 && list_marker(properties).is_some() {
+            write!(out, " style=\"padding-inline-start:0;margin-block:0\"")?;
+        } else if hwp3 {
             write!(out, " style=\"margin-block:0\"")?;
         }
         let start = number.unwrap_or(1);
@@ -1323,6 +1378,16 @@ fn html_table(
     links: &Properties,
     style: TableStyle,
 ) -> Result<()> {
+    let style = if style == TableStyle::Markdown
+        && rows
+            .iter()
+            .flatten()
+            .any(|c| cell_background(&c.properties, links).is_some())
+    {
+        TableStyle::HwpDocument
+    } else {
+        style
+    };
     let styled = style != TableStyle::Markdown;
     let hwp = style.is_hwp();
     let source_borders = styled
@@ -1393,7 +1458,7 @@ fn html_table(
                 write!(out, " rowspan=\"{n}\"")?
             }
             if styled {
-                cell_attributes(out, &c.properties, style)?;
+                cell_attributes(out, &c.properties, links, style)?;
             }
             out.push('>');
             if styled && !c.word_paragraphs.is_empty() {
@@ -2224,6 +2289,15 @@ pub fn render_with_layout(
                 continue;
             }
             markdown_blank_lines(&mut out, std::mem::take(&mut blank_lines));
+            let hwp_marker = doc.format == "hwp"
+                && !hwp3
+                && matches!(block, Block::Paragraph { list: Some(list), properties, .. }
+                    if !list.ordered && list_marker(properties).is_some());
+            let markdown_html_list = !html && mode != "semantic" && hwp_marker;
+            if !html && !markdown_html_list && !html_lists.levels.is_empty() {
+                html_lists.finish(&mut out)?;
+                out.push('\n');
+            }
             if !matches!(block, Block::Paragraph { list: Some(_), .. }) {
                 html_lists.finish(&mut out)?;
             }
@@ -2268,6 +2342,7 @@ pub fn render_with_layout(
                         None
                     };
                     let use_html = html
+                        || markdown_html_list
                         || (list.is_none()
                             && heading == 0
                             && (mode == "layout"
@@ -2284,7 +2359,12 @@ pub fn render_with_layout(
                     } else if html && properties.contains_key("word-paragraph") {
                         word_html_paragraph(items, links)
                     } else {
-                        runs(items, (!use_html).then_some(context), links, html)
+                        runs(
+                            items,
+                            (!use_html).then_some(context),
+                            links,
+                            html || markdown_html_list,
+                        )
                     };
                     if !html && in_list && list.is_none() {
                         out.push('\n');
@@ -2298,15 +2378,29 @@ pub fn render_with_layout(
                         };
                         let mut attrs = paragraph_css(
                             properties,
-                            mode == "layout" || html,
+                            mode == "layout" || html || markdown_html_list,
                             (mode == "layout").then_some(left),
                         )?;
-                        if let Some(css) = hwp5.and_then(|layout| layout.paragraph_css.get(&index))
+                        if let Some(css) = s
+                            .hwp5_layout
+                            .as_ref()
+                            .filter(|_| document_pages.enabled || markdown_html_list)
+                            .and_then(|layout| layout.paragraph_css.get(&index))
                         {
                             attrs.push_str(css);
                         }
                         let dir = direction(properties);
                         if let Some(list) = list {
+                            if hwp_marker {
+                                attrs.push_str("list-style-position:inside;");
+                            }
+                            if markdown_html_list
+                                && html_lists.levels.is_empty()
+                                && !out.is_empty()
+                                && !out.ends_with("\n\n")
+                            {
+                                out.push('\n');
+                            }
                             let value = html_lists.item(&mut out, list, properties, hwp3)?;
                             write!(out, "<li{dir} style=\"{attrs}\"")?;
                             if let Some(value) = value {
@@ -2426,6 +2520,7 @@ pub fn render_with_layout(
                         cell.colspan.is_some_and(|span| span != 1)
                             || cell.rowspan.is_some_and(|span| span != 1)
                             || cell.properties.contains_key("table_headerless")
+                            || cell_background(&cell.properties, links).is_some()
                             || cell.blocks.iter().any(|b| matches!(b, Block::Table { .. }))
                     });
                     if html || needs_html || rows.len().saturating_mul(width) > CELL_LIMIT {

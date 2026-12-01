@@ -170,10 +170,12 @@ struct HwpFormatting {
     borders: Vec<Properties>,
     paragraphs: Vec<HwpParagraphStyle>,
     characters: Vec<Style>,
+    bullets: Vec<Option<char>>,
 }
 
 struct HwpParagraphStyle {
     flags: u32,
+    bullet_id: u16,
     css: Option<Arc<str>>,
 }
 
@@ -222,6 +224,7 @@ impl HwpParagraphStyle {
         }
         Self {
             flags,
+            bullet_id: u16le(data, 30).unwrap_or_default(),
             css: (!css.is_empty()).then(|| Arc::from(css)),
         }
     }
@@ -286,11 +289,22 @@ impl HwpFormatting {
                             );
                         }
                     }
-                    if u32le(record.data, 32).is_ok_and(|flags| flags & 1 != 0)
+                    let fill = u32le(record.data, 32).unwrap_or_default();
+                    if fill & 1 != 0
                         && let Some(shade) = record.data.get(36..40)
                         && shade != [255; 4]
                     {
                         props.insert("background-color".into(), hwp_color(shade));
+                    }
+                    // Solid colors, when present, precede the image fill fields.
+                    let image_offset = if fill & 1 == 0 { 36 } else { 48 };
+                    if fill & 6 == 2
+                        && let Some(&mode @ 0..=14) = record.data.get(image_offset)
+                        && let Ok(id) = u16le(record.data, image_offset + 4)
+                        && id != 0
+                    {
+                        props.insert("background-image".into(), format!("hwp/{id}"));
+                        props.insert("background-image-mode".into(), mode.to_string());
                     }
                     styles.borders.push(props);
                 }
@@ -323,6 +337,13 @@ impl HwpFormatting {
                 }
                 25 if styles.paragraphs.len() <= u16::MAX as usize => {
                     styles.paragraphs.push(HwpParagraphStyle::read(record.data));
+                }
+                24 if styles.bullets.len() < u16::MAX as usize => {
+                    let marker = u16le(record.data, 12)
+                        .ok()
+                        .and_then(|code| char::from_u32(u32::from(code)))
+                        .filter(|c| !c.is_control() && !c.is_whitespace());
+                    styles.bullets.push(marker);
                 }
                 _ => {}
             }
@@ -585,6 +606,16 @@ fn hwp_block<'a>(
                                     ordered: kind == 2,
                                     depth: usize::from(level),
                                 });
+                                if kind == 3
+                                    && let Some(marker) = shape
+                                        .bullet_id
+                                        .checked_sub(1)
+                                        .and_then(|index| styles.bullets.get(usize::from(index)))
+                                        .copied()
+                                        .flatten()
+                                {
+                                    properties.insert("list-marker".into(), marker.to_string());
+                                }
                             }
                             _ => {}
                         }
@@ -717,13 +748,24 @@ fn hwp_images(
         let mut reader = hwp_reader(ole, &path, packed)?;
         let mut prefix = Vec::new();
         reader.by_ref().take(12).read_to_end(&mut prefix)?;
-        if image_ext(&prefix).is_none() {
+        let Some(extension) = image_ext(&prefix) else {
             continue;
-        }
-        let bytes = read_hwp_stream(reader, prefix)?;
+        };
+        let mut bytes = read_hwp_stream(reader, prefix)?;
         total += bytes.len();
         if total > EXPANSION_LIMIT {
             return Err("HWP expansion limit exceeded".into());
+        }
+        if extension == "tif" {
+            let png = crate::raster::tiff_png(&bytes);
+            crate::limits::check_request()?;
+            if let Ok(png) = png {
+                let extra = png.len().saturating_sub(bytes.len());
+                if png.len() <= PART_LIMIT && extra <= EXPANSION_LIMIT - total {
+                    total += extra;
+                    bytes = png;
+                }
+            }
         }
         doc.assets.insert(key, bytes);
     }
