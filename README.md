@@ -10,6 +10,8 @@ rdocs2md is a simple portable executable written in Rust, with AI-agent-friendly
 
 ## Quick start
 
+You can download the latest version from the [Releases Page](https://github.com/kirinonakar/rdocs2md/releases).
+
 Open the folder that contains the executable in PowerShell and run it.
 
 ```powershell
