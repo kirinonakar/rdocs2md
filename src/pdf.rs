@@ -1,5 +1,5 @@
 use crate::{model::*, visibility::TINY_POINTS};
-use lopdf::{Document as Pdf, LoadOptions, Object, content::Content};
+use lopdf::{Document as Pdf, Encoding, LoadOptions, Object, content::Content};
 use std::collections::HashMap;
 #[derive(Clone, Copy)]
 struct Matrix([f32; 6]);
@@ -33,6 +33,7 @@ use layout::{Fragment, HorizontalRule, VerticalRule, approximate_width, layout};
 
 const PDF_RULE_LIMIT: usize = 4096;
 const TRACKED_GLYPH_LIMIT: usize = 65536;
+const FONT_MAP_LIMIT: usize = 4 * MIB;
 
 #[derive(Clone, Copy)]
 struct TextState {
@@ -356,8 +357,72 @@ fn hyhwp_eq_cid(cid: u16) -> Option<char> {
     hyhwp_eq_unicode(char::from_u32(0xe000 + offset)?)
 }
 
-fn decode_identity_text(encoding: &lopdf::Encoding<'_>, bytes: &[u8]) -> Option<String> {
-    let lopdf::Encoding::UnicodeMapEncoding(map) = encoding else {
+enum FontEncoding<'a> {
+    Pdf(Encoding<'a>),
+    Predefined(&'static encoding_rs::Encoding),
+}
+
+impl<'a> FontEncoding<'a> {
+    fn new(pdf: &'a Pdf, font: &'a lopdf::Dictionary) -> lopdf::Result<Self> {
+        if font.has_type(b"Font")
+            && font.get(b"Subtype").and_then(Object::as_name).ok() == Some(b"Type0")
+        {
+            // lopdf 0.47 checks /Encoding first. Resolve ToUnicode through a
+            // dictionary containing only the stream reference to keep the size limit.
+            if let Ok(reference @ Object::Reference(_)) = font.get(b"ToUnicode") {
+                let map_font =
+                    lopdf::dictionary! {"Type" => "Font", "ToUnicode" => reference.clone()};
+                if let Encoding::UnicodeMapEncoding(map) =
+                    map_font.get_font_encoding_with_limit(pdf, FONT_MAP_LIMIT)?
+                {
+                    return Ok(Self::Pdf(Encoding::UnicodeMapEncoding(map)));
+                }
+            }
+
+            if let Some(name) = font
+                .get_deref(b"Encoding", pdf)
+                .and_then(Object::as_name)
+                .ok()
+                .and_then(|name| {
+                    name.strip_suffix(b"-H")
+                        .or_else(|| name.strip_suffix(b"-V"))
+                })
+            {
+                // The source codes of these predefined CMaps have a known text encoding.
+                let codec = match name {
+                    b"UniKS-UCS2" | b"UniKS-UTF16" | b"UniJIS-UCS2" | b"UniJIS-UCS2-HW"
+                    | b"UniJIS-UTF16" | b"UniJIS2004-UTF16" => Some(encoding_rs::UTF_16BE),
+                    b"KSC-EUC" | b"KSCms-UHC" | b"KSCms-UHC-HW" => Some(encoding_rs::EUC_KR),
+                    b"90ms-RKSJ" | b"90msp-RKSJ" => Some(encoding_rs::SHIFT_JIS),
+                    _ => None,
+                };
+                if let Some(codec) = codec {
+                    return Ok(Self::Predefined(codec));
+                }
+            }
+        }
+        font.get_font_encoding_with_limit(pdf, FONT_MAP_LIMIT)
+            .map(Self::Pdf)
+    }
+
+    fn decode(&self, bytes: &[u8], hyhwp_eq: bool, fixed_cids: bool) -> lopdf::Result<String> {
+        match self {
+            Self::Pdf(encoding) if hyhwp_eq => Ok(decode_hyhwp_eq(encoding, bytes)),
+            Self::Pdf(encoding) => {
+                if fixed_cids && let Some(text) = decode_identity_text(encoding, bytes) {
+                    return Ok(text);
+                }
+                Pdf::decode_text(encoding, bytes)
+            }
+            Self::Predefined(encoding) => {
+                Ok(encoding.decode_without_bom_handling(bytes).0.into_owned())
+            }
+        }
+    }
+}
+
+fn decode_identity_text(encoding: &Encoding<'_>, bytes: &[u8]) -> Option<String> {
+    let Encoding::UnicodeMapEncoding(map) = encoding else {
         return None;
     };
     // Identity-H has fixed two-byte codes. Some exporters write a numeric
@@ -371,7 +436,7 @@ fn decode_identity_text(encoding: &lopdf::Encoding<'_>, bytes: &[u8]) -> Option<
     Some(String::from_utf16_lossy(&utf16))
 }
 
-fn decode_hyhwp_eq(encoding: &lopdf::Encoding<'_>, bytes: &[u8]) -> String {
+fn decode_hyhwp_eq(encoding: &Encoding<'_>, bytes: &[u8]) -> String {
     let mut text = String::new();
     for code in bytes.as_chunks::<2>().0 {
         let decoded = decode_identity_text(encoding, code)
@@ -966,7 +1031,7 @@ impl PageReader<'_> {
                 && let Some(mapping) = math_pi_encoding(self.pdf, font)
             {
                 math_pi.insert(key.clone(), mapping);
-            } else if let Ok(e) = font.get_font_encoding_with_limit(self.pdf, 4 * MIB) {
+            } else if let Ok(e) = FontEncoding::new(self.pdf, font) {
                 enc.insert(key.clone(), e);
             }
             if enc.contains_key(key) || math_pi.contains_key(key) {
@@ -1340,20 +1405,11 @@ impl PageReader<'_> {
                     for part in parts {
                         if let Ok(b) = part.as_str() {
                             let decoded = if let Some(e) = enc.get(&font) {
-                                if hyhwp_eq {
-                                    decode_hyhwp_eq(e, b)
-                                } else if let Some(text) = (code_width == 2)
-                                    .then(|| decode_identity_text(e, b))
-                                    .flatten()
-                                {
-                                    text
-                                } else {
-                                    match Pdf::decode_text(e, b) {
-                                        Ok(text) => text,
-                                        Err(_) => {
-                                            self.doc.warn("Text with an unreadable PDF font encoding was kept as replacement characters.");
-                                            "\u{fffd}".repeat(b.len())
-                                        }
+                                match e.decode(b, hyhwp_eq, code_width == 2) {
+                                    Ok(text) => text,
+                                    Err(_) => {
+                                        self.doc.warn("Text with an unreadable PDF font encoding was kept as replacement characters.");
+                                        "\u{fffd}".repeat(b.len())
                                     }
                                 }
                             } else {

@@ -238,6 +238,79 @@ fn pdf_with_pages(contents: &[&str]) -> Vec<u8> {
 }
 
 #[test]
+fn pdf_extracts_cjk_type0_fonts_with_and_without_to_unicode() {
+    use lopdf::{Document as Pdf, Object, Stream, dictionary};
+
+    let to_unicode = br"/CIDInit /ProcSet findresource begin
+12 dict begin begincmap
+/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def
+/CMapName /TestUnicode def
+/CMapType 2 def
+1 begincodespacerange <0000> <FFFF> endcodespacerange
+1 beginbfchar <AC00> <D55CAE00> endbfchar
+endcmap CMapName currentdict /CMap defineresource pop end end";
+    let cases = [
+        ("Identity-H", "AC00", Some(to_unicode.as_slice()), "한글"),
+        ("UniKS-UCS2-H", "AC00", Some(to_unicode.as_slice()), "한글"),
+        ("UniKS-UCS2-H", "D55CAE00", None, "한글"),
+        ("UniKS-UCS2-H", "D55CAE00", Some(b"invalid CMap"), "한글"),
+        ("UniJIS-UCS2-H", "65E5672C8A9E", None, "日本語"),
+        ("UniJIS-UTF16-H", "65E5672C8A9ED842DFB7", None, "日本語𠮷"),
+        ("KSC-EUC-H", "C7D1B1DB2041", None, "한글 A"),
+        ("KSCms-UHC-H", "8141", None, "갂"),
+        ("90ms-RKSJ-H", "93FA967B8CEA2041", None, "日本語 A"),
+    ];
+    for (encoding, hex, map, expected) in cases {
+        let input = positioned_pdf(format!("BT /F 12 Tf 20 150 Td <{hex}> Tj ET"));
+        let mut pdf = Pdf::load_mem(&input).unwrap();
+        let (base, ordering) = if expected.starts_with('日') {
+            ("HeiseiMin-W3", "Japan1")
+        } else {
+            ("HYSMyeongJo-Medium", "Korea1")
+        };
+        let cid = pdf.add_object(dictionary! {
+            "Type"=>"Font", "Subtype"=>"CIDFontType0", "BaseFont"=>base,
+            "CIDSystemInfo"=>dictionary! {
+                "Registry"=>Object::string_literal("Adobe"),
+                "Ordering"=>Object::string_literal(ordering), "Supplement"=>0,
+            },
+        });
+        let mut encoding_object = Object::Name(encoding.as_bytes().to_vec());
+        if encoding == "UniKS-UCS2-H" {
+            encoding_object = pdf.add_object(encoding_object).into();
+        }
+        let mut font = dictionary! {
+            "Type"=>"Font", "Subtype"=>"Type0", "BaseFont"=>base,
+            "Encoding"=>encoding_object, "DescendantFonts"=>vec![Object::Reference(cid)],
+        };
+        if let Some(map) = map {
+            let mut stream = Stream::new(dictionary! {}, map.to_vec());
+            stream.compress().unwrap();
+            font.set("ToUnicode", pdf.add_object(stream));
+        }
+        let page = pdf.get_pages()[&1];
+        let fonts = pdf
+            .get_dictionary_mut(page)
+            .unwrap()
+            .get_mut(b"Resources")
+            .unwrap()
+            .as_dict_mut()
+            .unwrap()
+            .get_mut(b"Font")
+            .unwrap()
+            .as_dict_mut()
+            .unwrap();
+        let font_id = fonts.get(b"F").unwrap().as_reference().unwrap();
+        pdf.objects.insert(font_id, font.into());
+        let mut bytes = Vec::new();
+        pdf.save_to(&mut bytes).unwrap();
+        let doc = convert(&bytes, false).unwrap();
+        let markdown = md(&doc);
+        assert!(markdown.contains(expected), "{encoding}: {markdown:?}");
+    }
+}
+
+#[test]
 fn pdf_hwp_math_preserves_formula_geometry_and_separate_lines() {
     use lopdf::{Document as Pdf, Stream, dictionary};
     let input = pdf_with_pages(&[r"
