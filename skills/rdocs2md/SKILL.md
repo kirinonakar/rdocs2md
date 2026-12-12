@@ -20,7 +20,7 @@ rdocs2md "book.xlsx" --format csv --sheet "Sales" -o "sales.csv"
 |---|---|
 | `--stdout` | Write one result to stdout. Batch output is JSON Lines with `input` and `content`. |
 | `-o` / `--output PATH`, `--out-dir DIR` | Save a single file or write a batch to a directory. |
-| `--format FORMAT` | `md` (default), `html`, `json`, or `csv` for XLS/XLSX/ODS. Select one sheet for plain CSV. |
+| `--format FORMAT` | `md` (default), `html`, `json`, or `csv` for XLS/XLSX/ODS. Multiple sheets save as `<stem>_<sheet>.csv` using the input or `-o` stem. One sheet keeps the requested filename. Multi-sheet `--stdout` includes `# Sheet:` headings. |
 | `--mode MODE` | Markdown rendering. `semantic` favors structure, `hybrid` (default) uses HTML for vertical or RTL text, and `layout` retains spacing and placement where supported. |
 | `--layout flow\|document` | HTML defaults to `flow`. `document` emits paper-style pages for document viewers. Markdown ignores this option. |
 | `--pages RANGE` | Select 1-based inclusive units, e.g. `1-3,5`. Aliases are `--slides`, `--sheets`, `--chapters`, and `--range`. |

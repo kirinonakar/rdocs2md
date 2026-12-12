@@ -1,9 +1,12 @@
-use crate::model::*;
+use crate::{batch, model::*, render};
 use std::{
     fs::{self, OpenOptions},
     io::{Read, Write},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 static NEXT: AtomicU64 = AtomicU64::new(0);
 pub fn parent(p: &Path) -> &Path {
@@ -19,6 +22,45 @@ pub fn absolute(p: &Path) -> Result<PathBuf> {
         .canonicalize()?
         .join(p.file_name().ok_or("expected filename")?))
 }
+
+/// Reserve sheet filenames alongside the batch's preassigned workbook stems.
+/// Render before publishing so a bad sheet cannot leave a partial conversion.
+pub fn csv_files(
+    doc: &Document,
+    base: &Path,
+    names: &Mutex<batch::OutputNames>,
+) -> Result<Vec<(PathBuf, String)>> {
+    let stem = base
+        .file_stem()
+        .ok_or("expected CSV filename")?
+        .to_string_lossy();
+    let mut files = Vec::with_capacity(doc.sections.len());
+    let mut total = 0;
+    for (i, section) in doc.sections.iter().enumerate() {
+        let text = render::csv(&doc.format, std::slice::from_ref(section))?;
+        total += text.len();
+        if total > EXPANSION_LIMIT {
+            return Err("rendered document exceeds output limit".into());
+        }
+        let title = section.title.trim().trim_matches('.').trim();
+        let title = if title.is_empty() {
+            format!("Sheet{}", section.index.unwrap_or(i + 1))
+        } else {
+            title.replace(|c: char| c.is_control() || r#"<>:"/\|?*"#.contains(c), "_")
+        };
+        // Leave room for the extension and a numeric collision suffix.
+        let prefix = &stem[..stem.floor_char_boundary(220)];
+        let title = &title[..title.floor_char_boundary(239 - prefix.len())];
+        let candidate = format!("{prefix}_{title}");
+        let unique = names.lock().unwrap().next_stem(candidate.as_ref());
+        files.push((
+            base.with_file_name(batch::output_name(&unique, "csv")),
+            text,
+        ));
+    }
+    Ok(files)
+}
+
 // Publish a completed file without replacing a concurrent writer's output.
 #[cfg(windows)]
 fn publish_new(from: &Path, to: &Path) -> std::io::Result<()> {

@@ -189,6 +189,10 @@ fn name_key(name: &OsStr) -> OsString {
 impl OutputNames {
     pub fn next(&mut self, input: &Path) -> OsString {
         let stem = input.file_stem().unwrap_or_else(|| OsStr::new("document"));
+        self.next_stem(stem)
+    }
+
+    pub(crate) fn next_stem(&mut self, stem: &OsStr) -> OsString {
         let suffix = self.next_suffix.entry(name_key(stem)).or_insert(1);
         loop {
             let mut name = stem.to_os_string();

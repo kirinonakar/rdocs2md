@@ -23,11 +23,14 @@ Open the folder that contains the executable in PowerShell and run it.
 .\rdocs2md.exe "document.doc" "data.ods" "reports/**/*.pdf" --recursive --out-dir "converted"
 .\rdocs2md.exe "report.pdf" --search "revenue" --pages 2-5 --limit 10
 .\rdocs2md.exe "reports/**/*.pdf" --search "total revenue" --recursive --limit 100
+.\rdocs2md.exe "book.xlsx" --format csv --out-dir "converted"
 .\rdocs2md.exe "book.xlsx" --format csv --sheet "Summary" -o "Summary.csv"
 .\rdocs2md.exe --help
 ```
 
 The default output is a `.md` file with the same name next to the input. The CLI may replace an existing result file, and a destination that resolves to an input file is rejected. `--stdout` writes one document, or one JSON line per successful file for a batch, while diagnostics go to stderr. Exit codes are `0` for success, `1` when a conversion or batch fails (each failed input is reported and the rest still run), and `2` for an invalid option.
+
+CSV exports save one file per selected sheet in XLS, XLSX and ODS workbooks. With two sheets named Sales and Summary, `book.xlsx` produces `book_Sales.csv` and `book_Summary.csv`. Use `-o report.csv` to change the prefix to `report`. Invalid filename characters become underscores and duplicate names get numeric suffixes such as `-2`. A single selected sheet keeps the exact output filename. Multi-sheet `--stdout` and inline MCP results keep the sheets together with `# Sheet:` headings.
 
 `rdocs2md --help` lists every CLI option. The agent skill is a compact CLI reference. [Agent skill](skills/rdocs2md/SKILL.md)
 
@@ -70,6 +73,8 @@ All conversion tools accept `format` (`md`, `html`, `json`, or `csv`, default `m
 HTML omits images by default. Both `extract_images` and `include_images` default to `false`. Use `extract_images: true` or supply `image_dir` to save separate image files and link to them. Explicitly setting `extract_images: false` ignores `image_dir`. Use `include_images: true` to embed images. When both options are enabled, HTML embeds the images and records the extracted file paths in `data-path`. The corresponding CLI flags are `--extract-images`, `--image-dir`, `--no-extract-images`, and `--include-images`.
 
 `convert_document` and `extract_document_range` accept an optional `output_path` with an extension that matches `format`. `convert_documents` requires `output_dir`, keeps existing result files, and reports `succeeded` and `failed` counts with each `output_path` or `error`. The `jobs` and `max_inflight_bytes` options behave as in the CLI. The parent of a new output or image directory must already exist, and extracted images go to a per-document folder next to the converted file or under `image_dir`.
+
+For multi-sheet CSV exports, MCP uses the filename stem of `output_path` as the prefix and returns `output_paths` in workbook order with the total `bytes`. Batch counts refer to input workbooks.
 
 `search_document`, `search_documents`, and `--search` match literal text within a paragraph or table cell, including text divided across formatting runs. Hits include up to 60 characters of context per side and the source section, page, block ID, and any available cell address or coordinates. `search_documents` accepts files, directories, and wildcard patterns. Its `limit` applies across the request. The report includes per-file `result` or `error` entries and sets `truncated` when matches or results were omitted. The CLI prints JSON Lines for batch searches and applies `--limit` per file. [Search result fields](skills/rdocs2md/SKILL.md#search)
 

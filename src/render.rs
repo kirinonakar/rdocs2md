@@ -1575,20 +1575,17 @@ fn csv_cell(cell: &Cell) -> String {
     text.replace("\r\n", "\n").replace('\r', "\n")
 }
 
-/// Workbook sheets as CSV. Every selected sheet is written in order; when more
-/// than one remains, a `# Sheet: NAME` line marks the sheet so that joining
-/// sheets into one file loses no information.
-fn csv(doc: &Document) -> Result<String> {
-    if !matches!(doc.format.as_str(), "xls" | "xlsx" | "ods") {
-        return Err(format!(
-            "csv output supports xls, xlsx and ods workbooks, not {}",
-            doc.format
-        )
-        .into());
+/// File exports pass one sheet at a time. A single text stream (stdout or
+/// inline MCP) keeps sheet markers when it contains several sheets.
+pub(crate) fn csv(format: &str, sections: &[Section]) -> Result<String> {
+    if !matches!(format, "xls" | "xlsx" | "ods") {
+        return Err(
+            format!("csv output supports xls, xlsx and ods workbooks, not {format}").into(),
+        );
     }
-    let marked = doc.sections.len() > 1;
+    let marked = sections.len() > 1;
     let mut out = String::new();
-    for (i, section) in doc.sections.iter().enumerate() {
+    for (i, section) in sections.iter().enumerate() {
         crate::limits::check_request()?;
         if marked {
             if i > 0 {
@@ -1953,7 +1950,7 @@ pub fn render_with_layout(
         return Err("HTML layout requires format html".into());
     }
     if format == "csv" {
-        return csv(doc);
+        return csv(&doc.format, &doc.sections);
     }
     if format == "json" {
         return Ok(serde_json::to_string_pretty(doc)? + "\n");

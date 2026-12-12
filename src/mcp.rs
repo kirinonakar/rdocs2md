@@ -17,6 +17,7 @@ use std::{
     panic::AssertUnwindSafe,
     path::{Component, Path, PathBuf},
     rc::Rc,
+    sync::Mutex,
     time::SystemTime,
 };
 const INLINE: usize = 512 * 1024;
@@ -106,7 +107,7 @@ fn definitions(root: &Path, allow_outside_root: bool) -> Vec<Value> {
                 "type":"string",
                 "enum":["md","html","json","csv"],
                 "default":"md",
-                "description":"CSV requires XLS, XLSX or ODS."
+                "description":"CSV requires XLS, XLSX or ODS. File exports with multiple sheets return output_paths for <stem>_<sheet>.csv files."
             });
             props["mode"] = json!({"type":"string","enum":["semantic","hybrid","layout"]});
             props["layout"] = json!({"type":"string","default":"flow","description":"Use flow or document for HTML page layout. Markdown ignores this option."});
@@ -437,34 +438,39 @@ impl Conversion<'_> {
         )
     }
 
-    fn save(&self, input: &Path, out: &Path, dir: Option<&Path>, root: &Path) -> Result<Value> {
+    fn save(
+        &self,
+        input: &Path,
+        out: &Path,
+        dir: Option<&Path>,
+        names: &Mutex<batch::OutputNames>,
+    ) -> Result<Value> {
         limits::check()?;
-        self.validate_output(out)?;
+        self.validate_output(out, self.format == "csv")?;
         let document = self.load(input, &self.sheets())?;
-        self.save_document(&document, out, dir, root)
+        self.save_document(&document, out, dir, names)
     }
 
-    fn render_document(
+    fn image_links(
         &self,
         document: &Document,
-        out: Option<&Path>,
         dir: Option<&Path>,
-        root: &Path,
-    ) -> Result<String> {
+        base: &Path,
+    ) -> Result<Properties> {
         limits::check()?;
         let mut links = if let Some(dir) = dir {
-            output::extract(document, dir, out.map(output::parent).unwrap_or(root))?
+            output::extract(document, dir, base)?
         } else {
             Properties::new()
         };
         if self.inline_images && !links.is_empty() {
             links = output::inline(document, &links)?;
         }
-        render_with_layout(document, self.format, self.mode, self.layout, &links)
+        Ok(links)
     }
 
-    fn validate_output(&self, out: &Path) -> Result<()> {
-        if out.exists()
+    fn validate_output(&self, out: &Path, prefix: bool) -> Result<()> {
+        if (!prefix && out.exists())
             || out
                 .extension()
                 .is_none_or(|v| !v.eq_ignore_ascii_case(self.format))
@@ -479,9 +485,28 @@ impl Conversion<'_> {
         document: &Document,
         out: &Path,
         dir: Option<&Path>,
-        root: &Path,
+        names: &Mutex<batch::OutputNames>,
     ) -> Result<Value> {
-        let value = self.render_document(document, Some(out), dir, root)?;
+        if self.format == "csv" && document.sections.len() > 1 {
+            let files = output::csv_files(document, out, names)?;
+            for (path, _) in &files {
+                self.validate_output(path, false)?;
+            }
+            self.image_links(document, dir, output::parent(out))?;
+            let mut paths = Vec::with_capacity(files.len());
+            let mut bytes = 0;
+            for (path, text) in files {
+                output::save(&path, text.as_bytes(), true)?;
+                bytes += text.len();
+                paths.push(path);
+            }
+            return Ok(json!({"output_paths":paths,"bytes":bytes,"warnings":document.warnings}));
+        }
+        if self.format == "csv" {
+            self.validate_output(out, false)?;
+        }
+        let links = self.image_links(document, dir, output::parent(out))?;
+        let value = render_with_layout(document, self.format, self.mode, self.layout, &links)?;
         output::save(out, value.as_bytes(), true)?;
         Ok(json!({"output_path":out,"bytes":value.len(),"warnings":document.warnings}))
     }
@@ -631,8 +656,8 @@ fn convert_batch(
                 .transpose()?;
             tasks.push((input, out, dir));
         }
-        // The document cache belongs to the request worker. Batch workers only need the root.
-        let root = access.root.as_path();
+        // CSV workers reserve sheet names after loading each workbook.
+        let names = Mutex::new(stems);
         let offset = report.len();
         parallel::unordered(
             &tasks,
@@ -643,7 +668,7 @@ fn convert_batch(
                     return None;
                 }
                 let result = recover_document(AssertUnwindSafe(|| {
-                    conversion.save(input, out, dir.as_deref(), root)
+                    conversion.save(input, out, dir.as_deref(), &names)
                 }));
                 Some(match result {
                     Ok(mut summary) => {
@@ -774,7 +799,7 @@ fn call(
         dir = Some(access.local(conversion.image_dir.unwrap_or(&default_dir), true)?);
     }
     if let Some(out) = &out {
-        conversion.validate_output(out)?;
+        conversion.validate_output(out, conversion.format == "csv")?;
     }
     // The cache stores documents parsed without image assets or visual layout.
     let sheets = conversion.sheets();
@@ -788,10 +813,17 @@ fn call(
             &document,
             &out,
             dir.as_deref(),
-            &access.root,
+            &Mutex::default(),
         )?);
     }
-    let content = conversion.render_document(&document, None, dir.as_deref(), &access.root)?;
+    let links = conversion.image_links(&document, dir.as_deref(), &access.root)?;
+    let content = render_with_layout(
+        &document,
+        format,
+        conversion.mode,
+        conversion.layout,
+        &links,
+    )?;
     // Conversion tools keep the document in the text block only; warnings still
     // travel as a second text block, and no body is sent twice.
     Ok(Reply::Report {

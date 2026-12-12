@@ -13,6 +13,7 @@ use std::{
     io::{self, Write},
     panic::AssertUnwindSafe,
     path::{Path, PathBuf},
+    sync::Mutex,
 };
 const HELP: &str = r#"rdocs2md — offline document conversion
 Usage: rdocs2md INPUT... [options]
@@ -26,6 +27,7 @@ Example: rdocs2md "report.pdf" -o "report.md"
   --out-dir DIRECTORY      Destination directory for batch conversion
   --stdout                 Write the document, or JSON Lines for multiple inputs
   --format md|html|json|csv  Select output format (default: md); csv needs a workbook
+                           Multiple sheets save as <stem>_<sheet>.csv per sheet
   --mode semantic|layout|hybrid   Markdown rendering mode (default: hybrid)
   --layout flow|document         HTML page layout (flow by default). Markdown ignores it.
   --pages RANGE            Select 1-based section indexes, e.g. 1-3,5
@@ -213,12 +215,18 @@ struct Completed {
 
 fn convert(
     a: &Args,
-    input: &Path,
-    stem: &OsStr,
-    path: &Path,
-    meta: Option<&Path>,
+    plan: &Plan,
     multi: bool,
+    inputs: &HashSet<PathBuf>,
+    names: &Mutex<batch::OutputNames>,
 ) -> Result<Completed> {
+    let Plan {
+        input,
+        stem,
+        path,
+        meta,
+        ..
+    } = plan;
     // Workers run this closure on their own thread, so the budget is per input.
     let _budget = rdocs2md::limits::start(a.timeout);
     let html = a.query.is_none() && a.format == "html";
@@ -259,12 +267,17 @@ fn convert(
             links = output::inline(&d, &links)?;
         }
     }
-    let text = render_with_layout(&d, &a.format, &a.mode, a.html_layout, &links)?;
-    if let Some(p) = meta {
-        output::save(p, serde_json::to_string_pretty(&d)?.as_bytes(), false)?
-    }
+    let render = || render_with_layout(&d, &a.format, &a.mode, a.html_layout, &links);
+    let save_metadata = || -> Result<()> {
+        if let Some(p) = meta {
+            output::save(p, serde_json::to_string_pretty(&d)?.as_bytes(), false)?;
+        }
+        Ok(())
+    };
     let mut notes = Vec::new();
     let emit = if a.stdout {
+        let text = render()?;
+        save_metadata()?;
         if multi {
             let mut line = serde_json::to_string(&BatchContent {
                 input,
@@ -275,7 +288,24 @@ fn convert(
         } else {
             Some(text)
         }
+    } else if a.format == "csv" && d.sections.len() > 1 {
+        let files = output::csv_files(&d, path, names)?;
+        let metadata_path = meta.as_deref().map(output::absolute).transpose()?;
+        for (target, _) in &files {
+            let absolute = output::absolute(target)?;
+            if inputs.contains(&absolute) || metadata_path.as_ref() == Some(&absolute) {
+                return Err(format!("output path collision: {}", target.display()).into());
+            }
+        }
+        save_metadata()?;
+        for (target, text) in files {
+            output::save(&target, text.as_bytes(), false)?;
+            notes.push(format!("{} -> {}", input.display(), target.display()));
+        }
+        None
     } else {
+        let text = render()?;
+        save_metadata()?;
         output::save(path, text.as_bytes(), false)?;
         notes.push(format!("{} -> {}", input.display(), path.display()));
         None
@@ -379,6 +409,7 @@ fn process(a: &Args) -> Result<i32> {
         .map(|plan| fs::metadata(&plan.input).map_or(0, |m| m.len()))
         .collect();
     let mut write_error = None;
+    let names = Mutex::new(stems);
     parallel::ordered(
         &plans,
         parallel::jobs_within(a.jobs, &sizes, a.inflight),
@@ -388,21 +419,12 @@ fn process(a: &Args) -> Result<i32> {
                 emit: None,
                 notes: vec![format!("{}: {error}", plan.input.display())],
             },
-            None => recover_document(AssertUnwindSafe(|| {
-                convert(
-                    a,
-                    &plan.input,
-                    &plan.stem,
-                    &plan.path,
-                    plan.meta.as_deref(),
-                    multi,
-                )
-            }))
-            .unwrap_or_else(|e| Completed {
-                ok: false,
-                emit: None,
-                notes: vec![format!("{}: {e}", plan.input.display())],
-            }),
+            None => recover_document(AssertUnwindSafe(|| convert(a, plan, multi, &taken, &names)))
+                .unwrap_or_else(|e| Completed {
+                    ok: false,
+                    emit: None,
+                    notes: vec![format!("{}: {e}", plan.input.display())],
+                }),
         },
         |done| {
             failed |= !done.ok;

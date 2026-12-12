@@ -345,6 +345,108 @@ fn pdf_document_html_keeps_text_and_vectors_when_images_are_disabled() {
     assert!(html.contains("<image") && html.contains("data:image/png;base64,"));
 }
 
+fn write_workbook(work: &Scratch) {
+    let mut zip = zip::ZipWriter::new(fs::File::create(work.path("book.ods")).unwrap());
+    for (name, content) in [
+        ("mimetype", "application/vnd.oasis.opendocument.spreadsheet"),
+        (
+            "content.xml",
+            r#"<document><body><spreadsheet>
+            <table name="매출"><table-row><table-cell><p>값, 단위</p></table-cell></table-row></table>
+            <table name="A/B"><table-row><table-cell><p>42</p></table-cell></table-row></table>
+            <table name="A:B"><table-row><table-cell><p>99</p></table-cell></table-row></table>
+            <table name="Empty"/>
+        </spreadsheet></body></document>"#,
+        ),
+    ] {
+        zip.start_file(name, zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(content.as_bytes()).unwrap();
+    }
+    zip.finish().unwrap();
+}
+
+#[test]
+fn csv_files_follow_selected_sheets_and_keep_stdout_as_one_stream() {
+    let work = Scratch::new();
+    write_workbook(&work);
+    let stream = work.run(&["book.ods", "--format", "csv", "--stdout"]);
+    assert!(stream.status.success());
+    assert!(
+        String::from_utf8(stream.stdout)
+            .unwrap()
+            .starts_with("# Sheet: 매출\n\"값, 단위\"\n")
+    );
+    assert!(!work.path("book_매출.csv").exists());
+
+    let result = work.run(&["book.ods", "--format", "csv", "--json", "book.json"]);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert!(!work.path("book.csv").exists());
+    for (file, csv) in [
+        ("book_매출.csv", "\"값, 단위\"\n"),
+        ("book_A_B.csv", "42\n"),
+        ("book_A_B-2.csv", "99\n"),
+        ("book_Empty.csv", ""),
+    ] {
+        assert_eq!(fs::read_to_string(work.path(file)).unwrap(), csv);
+        assert!(String::from_utf8_lossy(&result.stderr).contains(file));
+    }
+    let doc: Value = serde_json::from_slice(&fs::read(work.path("book.json")).unwrap()).unwrap();
+    assert_eq!(doc["sections"].as_array().unwrap().len(), 4);
+
+    let custom = work.run(&[
+        "book.ods",
+        "--format",
+        "csv",
+        "--sheets",
+        "1,3",
+        "-o",
+        "out.v1.csv",
+    ]);
+    assert!(custom.status.success());
+    assert!(!work.path("out.v1.csv").exists());
+    assert!(work.path("out.v1_매출.csv").exists());
+    assert_eq!(
+        fs::read_to_string(work.path("out.v1_A_B.csv")).unwrap(),
+        "99\n"
+    );
+    let one = work.run(&[
+        "book.ods", "--format", "csv", "--sheets", "2", "-o", "one.csv",
+    ]);
+    assert!(one.status.success());
+    assert_eq!(fs::read_to_string(work.path("one.csv")).unwrap(), "42\n");
+}
+
+#[test]
+fn csv_batch_reserves_names_and_checks_metadata_collisions() {
+    let work = Scratch::new();
+    write_workbook(&work);
+    fs::copy(work.path("book.ods"), work.path("book_매출.ods")).unwrap();
+    let result = work.run(&[
+        "book.ods",
+        "book_매출.ods",
+        "--format",
+        "csv",
+        "--out-dir",
+        "out",
+        "-j",
+        "2",
+    ]);
+    assert!(result.status.success());
+    assert!(work.path("out/book_매출-2.csv").is_file());
+    assert!(work.path("out/book_매출_매출.csv").is_file());
+    let original = b"do not overwrite";
+    fs::write(work.path("book_Empty.csv"), original).unwrap();
+    let collision = work.run(&["book.ods", "--format", "csv", "--json", "book_Empty.csv"]);
+    assert!(!collision.status.success());
+    assert!(!work.path("book_매출.csv").exists());
+    assert_eq!(fs::read(work.path("book_Empty.csv")).unwrap(), original);
+}
+
 #[test]
 fn csv_requires_a_workbook_but_sheet_selection_is_ignored_for_rtf() {
     let work = Scratch::new();
@@ -521,6 +623,8 @@ fn cli_search_reports_original_page_and_context() {
 #[test]
 fn mcp_advertises_and_renders_output_formats() {
     let work = Scratch::new();
+    write_workbook(&work);
+    fs::write(work.path("busy_A_B.csv"), "keep").unwrap();
     fs::write(
         work.path("sample.rtf"),
         br"{\rtf1\ansi First page\page Second page}",
@@ -647,6 +751,21 @@ fn mcp_advertises_and_renders_output_formats() {
                 "extract_images":false,"include_images":false,"image_dir":"missing-parent/ignored"
             }}),
         ),
+        convert(
+            21,
+            json!({"path":"book.ods","format":"csv","output_path":"sales.csv","range":"1-2"}),
+        ),
+        convert(
+            22,
+            json!({"path":"book.ods","format":"csv","output_path":"busy.csv"}),
+        ),
+        request(
+            23,
+            "tools/call",
+            json!({"name":"convert_documents","arguments":{
+                "paths":["book.ods"],"output_dir":"sheets","format":"csv"
+            }}),
+        ),
     ] {
         writeln!(stdin, "{message}").unwrap();
     }
@@ -680,11 +799,39 @@ fn mcp_advertises_and_renders_output_formats() {
             .iter()
             .filter(|reply| reply.get("id").is_some())
             .count(),
-        20
+        23
     );
     let reply = |id: usize| replies.iter().find(|reply| reply["id"] == id).unwrap();
     let result = |id: usize| &reply(id)["result"];
     let content = |id| result(id)["content"][0]["text"].as_str().unwrap();
+    let sales: Value = serde_json::from_str(content(21)).unwrap();
+    let paths = sales["output_paths"].as_array().unwrap();
+    assert_eq!(paths.len(), 2);
+    assert!(paths[0].as_str().unwrap().ends_with("sales_매출.csv"));
+    assert_eq!(
+        fs::read_to_string(paths[1].as_str().unwrap()).unwrap(),
+        "42\n"
+    );
+    assert!(!work.path("sales.csv").exists());
+    assert_eq!(result(22)["isError"], true);
+    assert_eq!(
+        fs::read_to_string(work.path("busy_A_B.csv")).unwrap(),
+        "keep"
+    );
+    assert!(!work.path("busy_매출.csv").exists());
+    let batch: Value = serde_json::from_str(content(23)).unwrap();
+    assert_eq!(batch["succeeded"], 1);
+    assert_eq!(
+        batch["results"][0]["output_paths"]
+            .as_array()
+            .unwrap()
+            .len(),
+        4
+    );
+    assert_eq!(
+        fs::read_to_string(work.path("sheets/book_A_B-2.csv")).unwrap(),
+        "99\n"
+    );
     for tool in result(2)["tools"].as_array().unwrap() {
         let schema = &tool["inputSchema"];
         let format = &schema["properties"]["format"];
