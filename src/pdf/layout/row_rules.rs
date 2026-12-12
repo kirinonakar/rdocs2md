@@ -73,7 +73,8 @@ fn caption_lines(
     Vec::new()
 }
 
-type Row = Vec<(usize, Range<usize>)>;
+type BandRange = (usize, Range<usize>);
+type Row = Vec<BandRange>;
 
 fn contents_between(
     bands: &[Vec<Fragment>],
@@ -104,6 +105,48 @@ fn contents_between(
         row.push((i, range));
     }
     (!row.is_empty() && previous_y - bottom.y <= size * 1.2).then_some(row)
+}
+
+// Some tables rule only the header and the bottom. A repeated label
+// alongside a value starts a row, while indented values wrap within it.
+fn labeled_rows<'a>(
+    bands: &[Vec<Fragment>],
+    contents: &'a [Row],
+    column_at: impl Fn(&Fragment) -> usize,
+) -> Option<Vec<&'a [BandRange]>> {
+    let [header, body] = contents else {
+        return None;
+    };
+    let [(i, range)] = header.as_slice() else {
+        return None;
+    };
+    let [left, right] = &bands[*i][range.clone()] else {
+        return None;
+    };
+    if column_at(left) != 0 || column_at(right) != 1 {
+        return None;
+    }
+    let mut starts = Vec::new();
+    for (index, (i, range)) in body.iter().enumerate() {
+        match &bands[*i][range.clone()] {
+            [label, value]
+                if column_at(label) == 0
+                    && column_at(value) == 1
+                    && fragment_text(label).split_whitespace().count() == 1 =>
+            {
+                starts.push(index)
+            }
+            [value] if index > 0 && column_at(value) == 1 => {}
+            _ => return None,
+        }
+    }
+    if starts.len() < 2 {
+        return None;
+    }
+    starts.push(body.len());
+    let mut rows = vec![header.as_slice()];
+    rows.extend(starts.windows(2).map(|pair| &body[pair[0]..pair[1]]));
+    Some(rows)
 }
 
 fn build_table(
@@ -142,13 +185,19 @@ fn build_table(
         cuts.extend(template.segments.iter().skip(1).map(|rule| rule.left));
     }
 
-    let is_header = contents[0]
-        .iter()
-        .flat_map(|(i, range)| &bands[*i][range.clone()])
-        .flat_map(|f| &f.runs)
-        .filter(|r| !r.text.trim().is_empty())
-        .all(|r| r.style.italic);
     let column_at = |f: &Fragment| cuts.partition_point(|&cut| f.x + 0.75 >= cut);
+    let inferred = if columns == 2 {
+        labeled_rows(bands, contents, column_at)
+    } else {
+        None
+    };
+    let is_header = inferred.is_some()
+        || contents[0]
+            .iter()
+            .flat_map(|(i, range)| &bands[*i][range.clone()])
+            .flat_map(|f| &f.runs)
+            .filter(|r| !r.text.trim().is_empty())
+            .all(|r| r.style.italic);
     let merged_header = columns > 1
         && is_header
         && lines[0].segments.len() == 1
@@ -156,6 +205,8 @@ fn build_table(
             .iter()
             .all(|(i, range)| bands[*i][range.clone()].iter().all(|f| column_at(f) == 0));
     let mut rows_per_column = vec![0; columns];
+    let logical_rows = inferred.unwrap_or_else(|| contents.iter().map(Vec::as_slice).collect());
+    let split_body = logical_rows.len() != contents.len();
     for (row, ranges) in contents.iter().enumerate() {
         if row == 0 && merged_header {
             continue;
@@ -182,7 +233,7 @@ fn build_table(
     let left = top.left;
     let right = top.right;
     let mut rows = Vec::new();
-    for (row, ranges) in contents.iter().enumerate() {
+    for (row, &ranges) in logical_rows.iter().enumerate() {
         let merged = row == 0 && merged_header;
         let mut cells: Vec<Vec<Fragment>> = (0..if merged { 1 } else { columns })
             .map(|_| Vec::new())
@@ -192,7 +243,10 @@ fn build_table(
                 cells[column_at(&f)].push(f);
             }
         }
-        let mut cells: Vec<Cell> = cells.into_iter().map(|f| fragment_cell(f, true)).collect();
+        let mut cells: Vec<Cell> = cells
+            .into_iter()
+            .map(|f| fragment_cell(f, !split_body))
+            .collect();
         for (col, cell) in cells.iter_mut().enumerate() {
             let left = col.checked_sub(1).map_or(left, |i| cuts[i]);
             let right = cuts.get(col).copied().filter(|_| !merged).unwrap_or(right);
@@ -209,8 +263,12 @@ fn build_table(
                         .insert("table_headerless".into(), "true".into());
                 }
             }
-            cell.properties
-                .insert("border-bottom".into(), border(&lines[row + 1]));
+            if !split_body || row == 0 || row + 1 == logical_rows.len() {
+                cell.properties.insert(
+                    "border-bottom".into(),
+                    border(&lines[(row + 1).min(contents.len())]),
+                );
+            }
         }
         if merged {
             cells[0].colspan = Some(columns);

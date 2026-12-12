@@ -2465,6 +2465,22 @@ pub fn render_with_layout(
                             val.replace('\n', &format!("\n{}", " ".repeat(indent + marker.len())))
                         )?
                     } else {
+                        if doc.format == "pdf"
+                            && matches!(s.blocks.get(index + 1), Some(Block::Table { .. }))
+                            && items
+                                .iter()
+                                .flat_map(|run| run.text.split_whitespace())
+                                .next()
+                                .is_some_and(|word| word.eq_ignore_ascii_case("table"))
+                        {
+                            previous_pdf_line = None;
+                            if out.ends_with("  \n") {
+                                out.truncate(out.len() - 3);
+                                out.push_str("\n\n");
+                            } else if !out.is_empty() && !out.ends_with("\n\n") {
+                                out.push('\n');
+                            }
+                        }
                         if heading > 0 {
                             write!(out, "{} ", "#".repeat(heading.min(6) as usize))?
                         }

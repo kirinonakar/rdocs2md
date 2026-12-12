@@ -668,6 +668,33 @@ fn pdf_segmented_rules_keep_centered_headers_and_wrapped_cells() {
 }
 
 #[test]
+fn pdf_splits_labeled_rows_and_separates_table_caption() {
+    let page = "0.5 w 40 170 m 104 170 l 104 170 m 260 170 l S
+        40 156 m 104 156 l 104 156 m 260 156 l S
+        40 82 m 104 82 l 104 82 m 260 82 l S
+        BT /F 8 Tf 1 0 0 1 40 197 Tm (Figure note.) Tj
+        1 0 0 1 40 187 Tm (More text.) Tj
+        1 0 0 1 40 177 Tm (Table 2. Categories) Tj
+        1 0 0 1 48 160 Tm (Category) Tj 1 0 0 1 150 160 Tm (Criteria) Tj
+        1 0 0 1 60 146 Tm (N0) Tj 1 0 0 1 106 146 Tm (First) Tj
+        1 0 0 1 60 134 Tm (N1) Tj 1 0 0 1 106 134 Tm (Second) Tj
+        1 0 0 1 111 122 Tm (continued) Tj
+        1 0 0 1 60 110 Tm (N2) Tj 1 0 0 1 106 110 Tm (Third) Tj
+        1 0 0 1 60 98 Tm (N3) Tj 1 0 0 1 106 98 Tm (Fourth) Tj
+        1 0 0 1 111 86 Tm (wrapped.) Tj ET";
+    let doc = convert(&pdf_with_pages(&[page]), false).unwrap();
+    let markdown = md(&doc);
+    assert!(
+        markdown.contains(
+            "\n\nTable 2. Categories\n\n| Category | Criteria |\n\
+        | --- | --- |\n| N0 | First |\n| N1 | Second continued |\n\
+        | N2 | Third |\n| N3 | Fourth wrapped. |"
+        ),
+        "{markdown}"
+    );
+}
+
+#[test]
 fn pdf_recovers_rows_from_horizontal_rules_without_vertical_borders() {
     let multi_column = "0.5 w 40 193 m 210 193 l S\n\
         40 180 m 104 180 l 104 180 m 210 180 l S\n\
