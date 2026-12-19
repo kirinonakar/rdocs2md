@@ -139,6 +139,8 @@ impl Font {
             math,
             family: if math {
                 "Cambria Math, STIX Two Math, serif"
+            } else if name.contains("timesnewroman") || name.contains("times-") {
+                "Times New Roman, Liberation Serif, serif"
             } else if name.contains("courier") || name.contains("mono") {
                 "Consolas, monospace"
             } else if name.contains("gulim") {
@@ -362,16 +364,27 @@ impl PageLayout {
                     paint,
                 } => {
                     let [a, b, c, d, e, f] = basis.0;
+                    // PDFs may encode 10pt as a 1pt font with a 10x matrix.
+                    // Move the scale into the SVG font size so minimum font
+                    // settings and subpixel rounding aren't magnified as well.
+                    let scale = c.hypot(d);
+                    let scale = if scale.is_finite() && scale > 1. && *size < 4. {
+                        scale
+                    } else {
+                        1.
+                    };
+                    let size = size * scale;
+                    let width = width * scale;
                     // SVG glyphs use downward-positive Y; the PDF text matrix uses upward-positive Y.
                     write!(out, "<text")?;
-                    matrix(out, [a, b, -c, -d, e, f])?;
+                    matrix(out, [a / scale, b / scale, -c / scale, -d / scale, e, f])?;
                     write!(
                         out,
                         " font-size=\"{size:.4}\" font-family=\"{}\" fill=\"{}\"",
                         font.family,
                         color(*paint),
                     )?;
-                    if *width > 0. {
+                    if width > 0. {
                         write!(
                             out,
                             " textLength=\"{width:.4}\" lengthAdjust=\"spacingAndGlyphs\""

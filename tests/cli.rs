@@ -1050,3 +1050,51 @@ fn pdf_sampled_spot_colors_restore_fill_and_stroke_after_save() {
         assert!(text.contains(expected), "{text}");
     }
 }
+
+#[test]
+fn pdf_table_padding_moves_the_next_cell_without_stretching_glyphs() {
+    use lopdf::{Document, Object, Stream, dictionary};
+    let work = Scratch::new();
+    let mut pdf = Document::with_version("1.4");
+    let pages = pdf.new_object_id();
+    let mut widths = vec![Object::Integer(500); 26];
+    widths[0] = Object::Integer(250);
+    let font = pdf.add_object(dictionary! {
+        "Type"=>"Font","Subtype"=>"Type1","BaseFont"=>"Times-Roman",
+        "FirstChar"=>32,"LastChar"=>57,"Widths"=>widths
+    });
+    let stream = pdf.add_object(Stream::new(dictionary! {},
+        b"BT /F 1 Tf 1.75 Tw 10 0 0 10 20 70 Tm [($)(972)( )]TJ ($945 )Tj 10 0 0 10 20 40 Tm ( 12 )Tj ET".to_vec()));
+    let page = pdf.add_object(dictionary! {
+        "Type"=>"Page","Parent"=>pages,"Contents"=>stream,
+        "MediaBox"=>vec![0.into(),0.into(),200.into(),100.into()],
+        "Resources"=>dictionary!{"Font"=>dictionary!{"F"=>font}}
+    });
+    pdf.objects.insert(
+        pages,
+        dictionary! {"Type"=>"Pages","Kids"=>vec![Object::Reference(page)],"Count"=>1}.into(),
+    );
+    let catalog = pdf.add_object(dictionary! {"Type"=>"Catalog","Pages"=>pages});
+    pdf.trailer.set("Root", catalog);
+    pdf.save(work.path("prices.pdf")).unwrap();
+    let result = work.run(&[
+        "prices.pdf",
+        "--format",
+        "html",
+        "--layout",
+        "document",
+        "--stdout",
+    ]);
+    assert!(result.status.success());
+    let text = String::from_utf8(result.stdout).unwrap();
+    assert_eq!(text.matches("font-size=\"10.0000\"").count(), 3, "{text}");
+    assert_eq!(text.matches("textLength=\"20.0000\"").count(), 2, "{text}");
+    assert!(
+        text.contains("60.0000 70.0000)") && text.contains(">$945</text>"),
+        "{text}"
+    );
+    assert!(
+        text.contains("40.0000 40.0000)") && text.contains("textLength=\"10.0000\""),
+        "{text}"
+    );
+}

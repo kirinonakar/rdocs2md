@@ -1562,12 +1562,29 @@ impl PageReader<'_> {
                             } else {
                                 paint.fill
                             };
+                            // Table cells often use a large Tw on padding spaces to
+                            // position the next value. Keep the full PDF advance, but
+                            // exclude that padding from SVG's glyph stretch target.
+                            let mut value = run.text.as_str();
+                            let (mut origin, mut width) = (start, end - start);
+                            if code_width == 1
+                                && state.word_spacing > state.size.abs() * 0.25
+                                && (value.starts_with(' ') || value.ends_with(' '))
+                            {
+                                let space = font_metrics.advance(b" ", " ", state);
+                                let trimmed = value.trim_matches(' ');
+                                origin += (value.len() - value.trim_start_matches(' ').len())
+                                    as f32
+                                    * space;
+                                width -= (value.len() - trimmed.len()) as f32 * space;
+                                value = trimmed;
+                            }
                             drawing.add_text(
                                 clip,
-                                &run.text,
-                                basis.shift(start, state.rise),
+                                value,
+                                basis.shift(origin, state.rise),
                                 state.size.abs(),
-                                end - start,
+                                width,
                                 font,
                                 color,
                             );
