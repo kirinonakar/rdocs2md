@@ -999,3 +999,54 @@ fn invalid_sheet_destination_keeps_metadata_and_siblings_untouched() {
     assert!(!work.path("book_매출.csv").exists());
     assert_eq!(fs::read_dir(&work.0).unwrap().count(), 3);
 }
+
+#[test]
+fn pdf_sampled_spot_colors_restore_fill_and_stroke_after_save() {
+    use lopdf::{Document, Object, Stream, dictionary};
+    let work = Scratch::new();
+    let mut pdf = Document::with_version("1.4");
+    let pages = pdf.new_object_id();
+    let function = pdf.add_object(Stream::new(dictionary! {
+        "FunctionType"=>0,"Domain"=>vec![0.into(),1.into()],"Size"=>vec![2.into()],
+        "BitsPerSample"=>8, "Range"=>vec![0.into(),1.into(),0.4.into(),1.into(),0.6.into(),1.into()]
+    }, vec![255,255,255,0,0,0]));
+    let spot = pdf.add_object(vec![
+        Object::Name(b"Separation".to_vec()),
+        Object::Name(b"Ink".to_vec()),
+        Object::Name(b"DeviceRGB".to_vec()),
+        function.into(),
+    ]);
+    let stream = pdf.add_object(Stream::new(
+        dictionary! {},
+        b"0 g /Ink cs 0.5 scn /Ink CS 1 SCN
+        q 1 0 0 rg 0 G 10 10 30 30 re B Q
+        50 50 30 30 re B 0 sc 10 80 30 10 re f"
+            .to_vec(),
+    ));
+    let page = pdf.add_object(dictionary! {
+        "Type"=>"Page","Parent"=>pages,"Contents"=>stream,
+        "MediaBox"=>vec![0.into(),0.into(),100.into(),100.into()],
+        "Resources"=>dictionary!{"ColorSpace"=>dictionary!{"Ink"=>spot}}
+    });
+    pdf.objects.insert(
+        pages,
+        dictionary! {"Type"=>"Pages","Kids"=>vec![Object::Reference(page)],"Count"=>1}.into(),
+    );
+    let catalog = pdf.add_object(dictionary! {"Type"=>"Catalog","Pages"=>pages});
+    pdf.trailer.set("Root", catalog);
+    pdf.save(work.path("spot.pdf")).unwrap();
+    let result = work.run(&[
+        "spot.pdf", "--format", "html", "--layout", "document", "--stdout",
+    ]);
+    assert!(result.status.success());
+    let text = String::from_utf8(result.stdout).unwrap();
+    for expected in [
+        "fill=\"#ff0000\"",
+        "stroke=\"#000000\"",
+        "fill=\"#80b3cc\"",
+        "stroke=\"#006699\"",
+        "fill=\"#ffffff\"",
+    ] {
+        assert!(text.contains(expected), "{text}");
+    }
+}

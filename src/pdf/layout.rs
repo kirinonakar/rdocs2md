@@ -1786,7 +1786,19 @@ fn gutter(items: &[Item], verticals: &[VerticalRule]) -> Option<f32> {
         entry.0 += 1;
         entry.1 = entry.1.min(item.x);
     }
-    let mut candidates: Vec<_> = origins.into_values().filter(|(n, _)| *n >= 3).collect();
+    // Small indents and rounding can split one column start across several
+    // bins. Keep the leftmost origin so no line falls inside its own gutter.
+    let mut candidates: Vec<(usize, f32)> = Vec::new();
+    for (count, x) in origins.into_values() {
+        if let Some((total, start)) = candidates.last_mut()
+            && x - *start <= 5.
+        {
+            *total += count;
+        } else {
+            candidates.push((count, x));
+        }
+    }
+    candidates.retain(|(n, _)| *n >= 3);
     candidates.sort_by_key(|&(n, _)| std::cmp::Reverse(n));
     candidates
         .into_iter()
@@ -2143,6 +2155,7 @@ fn reflow(items: Vec<Item>, out: &mut Vec<Block>) {
                     .fold(item.end, f32::max);
                 if let Some(prev) = &previous
                     && continues(prev, &info, right)
+                    && !super::figure_caption(&runs)
                     && let Some(Block::Paragraph {
                         runs: para,
                         properties,

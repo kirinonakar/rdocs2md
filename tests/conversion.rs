@@ -2651,3 +2651,143 @@ fn docx_comments_and_tracked_deletions_are_reported() {
         d.warnings
     );
 }
+
+#[test]
+fn pdf_staggered_columns_with_variable_indents() {
+    let mut content = String::new();
+    for (row, right) in [176, 179, 177, 180].into_iter().enumerate() {
+        let y = 176 - row * 15;
+        content += &format!("BT /F 10 Tf 20 {y} Td (Left paragraph {row}.) Tj ET\n");
+        content += &format!(
+            "BT /F 10 Tf {right} {} Td (Right paragraph {row}.) Tj ET\n",
+            y - 3
+        );
+    }
+    let text = md(&convert(&positioned_pdf(content), false).unwrap());
+    assert!(
+        text.find("Left paragraph 3").unwrap() < text.find("Right paragraph 0").unwrap(),
+        "{text}"
+    );
+}
+
+#[test]
+fn pdf_recurring_margins_preserve_titles_and_body() {
+    let pages: Vec<_> = (1..=4)
+        .map(|page| {
+            let header = if page == 1 {
+                "Unique title"
+            } else {
+                "Journal header"
+            };
+            format!(
+                "BT /F 9 Tf 20 208 Td ({header}) Tj ET\n\
+                 BT /F 11 Tf 20 150 Td (Repeated body) Tj ET\n\
+                 BT /F 11 Tf 20 115 Td (Section {page}) Tj ET\n\
+                 BT /F 9 Tf 145 10 Td (Page {page} of 4) Tj ET\n"
+            )
+        })
+        .collect();
+    let bytes = pdf_with_pages(&pages.iter().map(String::as_str).collect::<Vec<_>>());
+    let doc = convert(&bytes, false).unwrap();
+    let text = md(&doc);
+    assert!(!text.contains("Journal header"), "{text}");
+    assert!(!text.contains(" of 4"), "{text}");
+    assert!(text.contains("Unique title"));
+    assert_eq!(text.matches("Repeated body").count(), 4);
+    assert_eq!(text.matches("Section ").count(), 4);
+    let one = md(&convert_range(&bytes, false, Some("2")).unwrap());
+    assert!(one.contains("Journal header"));
+    let two = md(&convert_range(&bytes, false, Some("2-3")).unwrap());
+    assert!(!two.contains("Journal header"));
+    assert!(!two.contains(" of 4"));
+}
+
+#[test]
+fn pdf_document_layout_keeps_running_headers_and_folios_while_flow_filters_them() {
+    let pages: Vec<_> = (1..=3)
+        .map(|page| {
+            format!(
+                "BT /F 8 Tf 20 210 Td (Running title) Tj ET\n\
+                 BT /F 12 Tf 20 176 Td (Chapter {page}) Tj ET\n\
+                 BT /F 11 Tf 20 140 Td (Body text) Tj ET\n\
+                 BT /F 9 Tf 140 10 Td (- {page} -) Tj ET\n"
+            )
+        })
+        .collect();
+    let bytes = pdf_with_pages(&pages.iter().map(String::as_str).collect::<Vec<_>>());
+    let path = std::env::temp_dir().join(format!("rdocs2md-margins-{}.pdf", std::process::id()));
+    let mut file = std::fs::File::create_new(&path).unwrap();
+    file.write_all(&bytes).unwrap();
+    drop(file);
+    let parsed = rdocs2md::load_sheets_with_layout(&path, false, true, None, &[]);
+    std::fs::remove_file(path).unwrap();
+    let doc = parsed.unwrap();
+    let html = render_with_layout(
+        &doc,
+        "html",
+        "hybrid",
+        HtmlLayout::Document,
+        &Properties::new(),
+    )
+    .unwrap();
+    assert_eq!(html.matches("pdf-canvas\"").count(), 3);
+    assert_eq!(html.matches("Running title").count(), 3);
+    assert_eq!(html.matches("Body text").count(), 3);
+    for page in 1..=3 {
+        assert!(html.contains(&format!("- {page} -")), "{html}");
+        assert!(html.contains(&format!("Chapter {page}")), "{html}");
+    }
+    let flow =
+        render_with_layout(&doc, "html", "hybrid", HtmlLayout::Flow, &Properties::new()).unwrap();
+    for output in [md(&doc), flow, serde_json::to_string(&doc).unwrap()] {
+        assert!(!output.contains("Running title"), "{output}");
+        for page in 1..=3 {
+            assert!(output.contains(&format!("Chapter {page}")), "{output}");
+            assert!(!output.contains(&format!("- {page} -")), "{output}");
+        }
+        assert_eq!(output.matches("Body text").count(), 3);
+    }
+}
+
+#[test]
+fn pdf_figure_caption_has_one_blank_line_above_it() {
+    for caption in ["Figure 1. Diagram", "Fig. 2: Diagram", "FIGURE 3. Diagram"] {
+        let bytes = positioned_pdf(format!(
+            "BT /F 10 Tf 20 190 Td (First.) Tj
+            0 -13 Td (Short.) Tj 0 -13 Td ({caption}) Tj ET"
+        ));
+        let text = md(&convert(&bytes, false).unwrap());
+        assert!(text.contains(&format!("Short.\n\n{caption}")), "{text}");
+
+        let bytes = positioned_pdf(format!(
+            "BT /F 10 Tf 20 190 Td (A sufficiently long preceding paragraph.) Tj
+            0 -13 Td ({caption}) Tj ET"
+        ));
+        let text = md(&convert(&bytes, false).unwrap());
+        assert!(text.contains(&format!("paragraph.\n\n{caption}")), "{text}");
+    }
+}
+
+#[test]
+fn pdf_korean_figure_caption_across_runs() {
+    let bytes = positioned_pdf(
+        "BT /F 10 Tf 20 190 Td (First.) Tj 0 -13 Td (Short.) Tj 0 -13 Td (Caption) Tj ET".into(),
+    );
+    let mut doc = convert(&bytes, false).unwrap();
+    for (label, title) in [
+        ("그림", " 1. 설명"),
+        ("[그림", " 2] 설명"),
+        ("그림", " 3에서 확인한다."),
+    ] {
+        let Some(Block::Paragraph { runs, .. }) = doc.sections[0].blocks.last_mut() else {
+            panic!()
+        };
+        *runs = vec![Run::text(label), Run::text(title)];
+        let text = md(&doc);
+        assert_eq!(
+            text.contains("Short.\n\n"),
+            !title.contains("에서"),
+            "{text}"
+        );
+    }
+}

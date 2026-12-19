@@ -26,10 +26,53 @@ impl Matrix {
         self.concat(Self([1., 0., 0., 1., x, y]))
     }
 }
+mod colors;
 mod layout;
+mod margins;
 mod math;
 pub(crate) mod page;
 use layout::{Fragment, HorizontalRule, VerticalRule, approximate_width, layout};
+
+/// A caption can span several font runs and still be a single visual line.
+pub(crate) fn figure_caption(runs: &[Run]) -> bool {
+    let mut chars = runs
+        .iter()
+        .flat_map(|r| r.text.chars())
+        .skip_while(|c| c.is_whitespace())
+        .peekable();
+    if !matches!(
+        chars.peek(),
+        Some('F' | 'f' | '그' | '[' | '<' | '〈' | '【')
+    ) {
+        return false;
+    }
+    let mut prefix: String = chars.take(48).collect();
+    prefix.make_ascii_lowercase();
+    let prefix = prefix
+        .trim_start_matches(['[', '<', '〈', '【'])
+        .trim_start();
+    let Some(rest) = ["figure", "fig.", "fig", "그림"]
+        .into_iter()
+        .find_map(|label| prefix.strip_prefix(label))
+    else {
+        return false;
+    };
+    let rest = rest.trim_start();
+    if rest.starts_with([':', '：']) {
+        return true;
+    }
+    let number = rest
+        .strip_prefix('s')
+        .filter(|_| !prefix.starts_with("그림"))
+        .unwrap_or(rest);
+    let tail = number.trim_start_matches(|c: char| c.is_ascii_digit());
+    tail.len() < number.len()
+        && (tail.is_empty()
+            || tail.starts_with([
+                '.', ':', '：', '-', '–', '—', ')', ']', '>', '〉', '】', '|',
+            ])
+            || tail.starts_with(char::is_whitespace))
+}
 
 const PDF_RULE_LIMIT: usize = 4096;
 const TRACKED_GLYPH_LIMIT: usize = 65536;
@@ -965,8 +1008,10 @@ fn page_frame(pdf: &Pdf, mut id: lopdf::ObjectId) -> (Option<[f32; 4]>, i64) {
     (bounds, rotation.unwrap_or(0))
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 struct TextPaint {
+    fill_space: colors::Space,
+    stroke_space: colors::Space,
     fill_white: bool,
     stroke_white: bool,
     fill: [u8; 3],
@@ -974,7 +1019,7 @@ struct TextPaint {
 }
 
 impl TextPaint {
-    fn is_white(self) -> bool {
+    fn is_white(&self) -> bool {
         match self.mode {
             0 | 4 => self.fill_white,
             1 | 5 => self.stroke_white,
@@ -1039,6 +1084,7 @@ impl PageReader<'_> {
             }
         }
 
+        let mut spaces = colors::Resources::new(self.pdf, resources);
         let mut stack = Vec::new();
         let mut line = Matrix::ID;
         let mut position = line;
@@ -1064,7 +1110,6 @@ impl PageReader<'_> {
                     .ok_or("PDF operand missing")
                     .and_then(|v| v.as_float().map_err(|_| "invalid PDF numeric operand"))
             };
-            let component = |i| num(i).ok().map(|v| (255. * v.clamp(0., 1.)).round() as u8);
             match op.operator.as_str() {
                 "BMC" => marked_spans.push(false),
                 "BDC" => marked_spans.push(
@@ -1081,7 +1126,7 @@ impl PageReader<'_> {
                     if stack.len() > 128 {
                         return Err("PDF graphics state depth exceeded".into());
                     }
-                    stack.push((ctm, font.clone(), state, stroke, paint, clip))
+                    stack.push((ctm, font.clone(), state, stroke, paint.clone(), clip))
                 }
                 "Q" => {
                     if let Some((m, f, s, line_style, text_paint, restored_clip)) = stack.pop() {
@@ -1112,52 +1157,27 @@ impl PageReader<'_> {
                         stroke.width = w;
                     }
                 }
-                "G" | "RG" => {
-                    if let Some(r) = component(0) {
-                        stroke.color = if op.operator == "G" {
-                            [r; 3]
-                        } else if let (Some(g), Some(b)) = (component(1), component(2)) {
-                            [r, g, b]
-                        } else {
-                            stroke.color
-                        };
-                    }
-                    paint.stroke_white = if op.operator == "G" {
-                        num(0).is_ok_and(|v| v >= 1.)
+                "cs" | "CS" | "g" | "G" | "rg" | "RG" | "k" | "K" | "sc" | "SC" | "scn" | "SCN" => {
+                    let (space, color, white) = if op.operator.as_bytes()[0].is_ascii_uppercase() {
+                        (
+                            &mut paint.stroke_space,
+                            &mut stroke.color,
+                            &mut paint.stroke_white,
+                        )
                     } else {
-                        (0..3).all(|i| num(i).is_ok_and(|v| v >= 1.))
+                        (
+                            &mut paint.fill_space,
+                            &mut paint.fill,
+                            &mut paint.fill_white,
+                        )
                     };
-                }
-                "g" | "rg" => {
-                    let count = if op.operator == "g" { 1 } else { 3 };
-                    paint.fill_white = (0..count).all(|i| num(i).is_ok_and(|v| v >= 1.));
-                    if count == 1
-                        && let Some(gray) = component(0)
-                    {
-                        paint.fill = [gray; 3];
-                    } else if let (Some(r), Some(g), Some(b)) =
-                        (component(0), component(1), component(2))
-                    {
-                        paint.fill = [r, g, b];
-                    }
-                }
-                "k" | "K" => {
-                    let white = (0..4).all(|i| num(i).is_ok_and(|v| v <= 0.));
-                    let ink = (0..4).map(component).collect::<Option<Vec<_>>>();
-                    if op.operator == "k" {
-                        paint.fill_white = white;
-                        if let Some(ink) = ink {
-                            paint.fill = to_rgb(ColorModel::Cmyk, &ink);
-                        }
+                    if let Some(rgb) = spaces.update(space, &op.operator, args) {
+                        *color = rgb;
+                        *white = rgb == [255; 3];
                     } else {
-                        paint.stroke_white = white;
-                        if let Some(ink) = ink {
-                            stroke.color = to_rgb(ColorModel::Cmyk, &ink);
-                        }
+                        *white = false;
                     }
                 }
-                "cs" | "sc" | "scn" => paint.fill_white = false,
-                "CS" | "SC" | "SCN" => paint.stroke_white = false,
                 "Tr" => {
                     if let Some(mode) = args.first().and_then(|v| v.as_i64().ok()) {
                         paint.mode = mode;
@@ -1609,7 +1629,7 @@ impl PageReader<'_> {
                                     r,
                                     ctm.concat(transform),
                                     stroke,
-                                    paint,
+                                    paint.clone(),
                                     clip,
                                 )?;
                                 self.active.pop();
@@ -1761,6 +1781,7 @@ pub fn parse(
         }
         doc.sections.push(sec)
     }
+    margins::remove(&mut doc.sections, &pdf, &pages)?;
     Ok(doc)
 }
 

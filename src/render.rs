@@ -2466,12 +2466,13 @@ pub fn render_with_layout(
                         )?
                     } else {
                         if doc.format == "pdf"
-                            && matches!(s.blocks.get(index + 1), Some(Block::Table { .. }))
-                            && items
-                                .iter()
-                                .flat_map(|run| run.text.split_whitespace())
-                                .next()
-                                .is_some_and(|word| word.eq_ignore_ascii_case("table"))
+                            && (crate::pdf::figure_caption(items)
+                                || (matches!(s.blocks.get(index + 1), Some(Block::Table { .. }))
+                                    && items
+                                        .iter()
+                                        .flat_map(|run| run.text.split_whitespace())
+                                        .next()
+                                        .is_some_and(|word| word.eq_ignore_ascii_case("table"))))
                         {
                             previous_pdf_line = None;
                             if out.ends_with("  \n") {
