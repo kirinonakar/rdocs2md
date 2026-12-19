@@ -4,11 +4,7 @@
 //! several workers while results are still reported in input order.
 use std::{
     collections::BTreeMap,
-    sync::{
-        Mutex,
-        atomic::{AtomicUsize, Ordering},
-        mpsc,
-    },
+    sync::{Condvar, Mutex, mpsc},
 };
 
 pub const MAX_JOBS: usize = 64;
@@ -119,36 +115,92 @@ where
     });
 }
 
+/// Admit inputs in order, releasing their byte budget as soon as work ends.
+/// An oversized input is allowed only when it runs alone.
+#[derive(Default)]
+struct Admission {
+    next: usize,
+    active: usize,
+    bytes: u64,
+}
+
+impl Admission {
+    fn claim(&mut self, sizes: &[u64], limit: u64) -> Option<usize> {
+        let size = *sizes.get(self.next)?;
+        if limit != 0 && self.active != 0 && (self.bytes > limit || size > limit - self.bytes) {
+            return None;
+        }
+        let index = self.next;
+        self.next += 1;
+        self.active += 1;
+        if limit != 0 {
+            self.bytes += size;
+        }
+        Some(index)
+    }
+
+    fn release(&mut self, size: u64, limit: u64) {
+        self.active -= 1;
+        if limit != 0 {
+            self.bytes -= size;
+        }
+    }
+}
+
 /// Report small results as they finish. Workers claim the next input without
-/// waiting for earlier inputs, and the sink gets each original index.
-pub(crate) fn unordered<T, R, F, S>(items: &[T], jobs: usize, work: F, mut sink: S)
-where
+/// waiting for earlier reports, and the sink gets each original index.
+pub(crate) fn unordered<T, R, F, S>(
+    items: &[T],
+    jobs: usize,
+    sizes: &[u64],
+    limit: u64,
+    work: F,
+    mut sink: S,
+) where
     T: Sync,
     R: Send,
     F: Fn(&T) -> Option<R> + Sync,
     S: FnMut(usize, R),
 {
-    if items.is_empty() {
-        return;
-    }
-    let workers = jobs.clamp(1, items.len());
-    if workers == 1 {
+    assert_eq!(items.len(), sizes.len());
+    let workers = jobs.max(1).min(items.len());
+    if workers <= 1 {
         for (index, item) in items.iter().enumerate() {
             let Some(result) = work(item) else { break };
             sink(index, result);
         }
         return;
     }
-    let next = AtomicUsize::new(0);
+    let state = Mutex::new(Admission::default());
+    let available = Condvar::new();
     let (send, receive) = mpsc::sync_channel(workers);
     std::thread::scope(|scope| {
         for _ in 0..workers {
-            let (next, work, send) = (&next, &work, send.clone());
+            let (state, available, work, send) = (&state, &available, &work, send.clone());
             scope.spawn(move || {
                 loop {
-                    let index = next.fetch_add(1, Ordering::Relaxed);
-                    let Some(item) = items.get(index) else { break };
-                    let Some(result) = work(item) else { break };
+                    let index = {
+                        let mut queue = state.lock().unwrap();
+                        loop {
+                            if queue.next == items.len() {
+                                return;
+                            }
+                            if let Some(index) = queue.claim(sizes, limit) {
+                                break index;
+                            }
+                            queue = available.wait(queue).unwrap();
+                        }
+                    };
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        work(&items[index])
+                    }));
+                    state.lock().unwrap().release(sizes[index], limit);
+                    available.notify_all();
+                    let Some(result) =
+                        result.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+                    else {
+                        break;
+                    };
                     if send.send((index, result)).is_err() {
                         break;
                     }
@@ -160,6 +212,32 @@ where
             sink(index, result);
         }
     });
+}
+
+/// Only use for file results: pending entries contain diagnostics, never bodies.
+pub fn files<T, R, F, S>(items: &[T], jobs: usize, sizes: &[u64], limit: u64, work: F, mut sink: S)
+where
+    T: Sync,
+    R: Send,
+    F: Fn(&T) -> R + Sync,
+    S: FnMut(R),
+{
+    let mut pending = BTreeMap::new();
+    let mut next = 0;
+    unordered(
+        items,
+        jobs,
+        sizes,
+        limit,
+        |item| Some(work(item)),
+        |index, result| {
+            pending.insert(index, result);
+            while let Some(result) = pending.remove(&next) {
+                sink(result);
+                next += 1;
+            }
+        },
+    );
 }
 
 #[cfg(test)]
@@ -217,6 +295,8 @@ mod tests {
         unordered(
             &[0, 1, 2, 3],
             2,
+            &[1; 4],
+            2,
             |item| {
                 if *item == 0 {
                     wait.lock()
@@ -233,6 +313,47 @@ mod tests {
             },
         );
         assert_eq!(results, BTreeMap::from([(0, 0), (1, 2), (2, 4), (3, 6)]));
+    }
+
+    #[test]
+    fn file_reports_stay_ordered_while_workers_reuse_input_budget() {
+        let (send, recv) = mpsc::channel();
+        let recv = Mutex::new(recv);
+        let mut seen = Vec::new();
+        files(
+            &[0, 1, 2, 3],
+            2,
+            &[1, 1, 1, 99],
+            2,
+            |&index| {
+                if index == 0 {
+                    recv.lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(5))
+                        .unwrap();
+                } else if index == 2 {
+                    send.send(()).unwrap();
+                }
+                index
+            },
+            |value| seen.push(value),
+        );
+        assert_eq!(seen, [0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn oversized_file_runs_alone_and_releases_budget() {
+        let mut queue = Admission::default();
+        let sizes = [1, 9, 0, 2, 3];
+        assert_eq!(queue.claim(&sizes, 4), Some(0));
+        assert_eq!(queue.claim(&sizes, 4), None);
+        queue.release(1, 4);
+        assert_eq!(queue.claim(&sizes, 4), Some(1));
+        assert_eq!(queue.claim(&sizes, 4), None);
+        queue.release(9, 4);
+        assert_eq!(queue.claim(&sizes, 4), Some(2));
+        assert_eq!(queue.claim(&sizes, 4), Some(3));
+        assert_eq!(queue.claim(&sizes, 4), None);
     }
 
     #[test]

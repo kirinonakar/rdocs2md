@@ -959,3 +959,43 @@ fn mcp_advertises_and_renders_output_formats() {
         assert!(result(id).get("structuredContent").is_none(), "id {id}");
     }
 }
+
+#[test]
+fn output_and_metadata_cannot_share_a_path() {
+    let work = Scratch::new();
+    fs::write(work.path("a.rtf"), br"{\rtf1 text}").unwrap();
+    for name in ["result.json", "./result.json"] {
+        let result = work.run(&["a.rtf", "-o", "result.json", "--json", name]);
+        assert_eq!(result.status.code(), Some(1));
+        assert!(String::from_utf8_lossy(&result.stderr).contains("collision"));
+        assert!(!work.path("result.json").exists());
+    }
+    #[cfg(windows)]
+    assert!(
+        !work
+            .run(&["a.rtf", "-o", "Result.JSON", "--json", "result.json"])
+            .status
+            .success()
+    );
+    fs::write(work.path("result.json"), b"original").unwrap();
+    assert!(
+        !work
+            .run(&["a.rtf", "-o", "result.json", "--json", "./result.json"])
+            .status
+            .success()
+    );
+    assert_eq!(fs::read(work.path("result.json")).unwrap(), b"original");
+}
+
+#[test]
+fn invalid_sheet_destination_keeps_metadata_and_siblings_untouched() {
+    let work = Scratch::new();
+    write_workbook(&work);
+    fs::write(work.path("meta.json"), b"original").unwrap();
+    fs::create_dir(work.path("book_Empty.csv")).unwrap();
+    let result = work.run(&["book.ods", "--format", "csv", "--json", "meta.json"]);
+    assert_eq!(result.status.code(), Some(1));
+    assert_eq!(fs::read(work.path("meta.json")).unwrap(), b"original");
+    assert!(!work.path("book_매출.csv").exists());
+    assert_eq!(fs::read_dir(&work.0).unwrap().count(), 3);
+}

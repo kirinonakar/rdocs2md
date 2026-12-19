@@ -251,6 +251,7 @@ fn convert(
     } else {
         output::parent(path)
     };
+    let mut tx = output::Transaction::default();
     let mut links = Properties::new();
     if a.extract_images {
         let dir = match &a.image_dir {
@@ -262,22 +263,18 @@ fn convert(
                 base.join(name)
             }
         };
-        links = output::extract(&d, &dir, base)?;
+        links = tx.extract(&d, &dir, base)?;
         if a.include_images && html {
             links = output::inline(&d, &links)?;
         }
     }
     let render = || render_with_layout(&d, &a.format, &a.mode, a.html_layout, &links);
-    let save_metadata = || -> Result<()> {
-        if let Some(p) = meta {
-            output::save(p, serde_json::to_string_pretty(&d)?.as_bytes(), false)?;
-        }
-        Ok(())
-    };
+    if let Some(p) = meta {
+        tx.stage(p, serde_json::to_string_pretty(&d)?.as_bytes(), false)?;
+    }
     let mut notes = Vec::new();
     let emit = if a.stdout {
         let text = render()?;
-        save_metadata()?;
         if multi {
             let mut line = serde_json::to_string(&BatchContent {
                 input,
@@ -290,26 +287,24 @@ fn convert(
         }
     } else if a.format == "csv" && d.sections.len() > 1 {
         let files = output::csv_files(&d, path, names)?;
-        let metadata_path = meta.as_deref().map(output::absolute).transpose()?;
         for (target, _) in &files {
-            let absolute = output::absolute(target)?;
-            if inputs.contains(&absolute) || metadata_path.as_ref() == Some(&absolute) {
+            let absolute = output::path_key(target)?;
+            if inputs.contains(&absolute) {
                 return Err(format!("output path collision: {}", target.display()).into());
             }
         }
-        save_metadata()?;
         for (target, text) in files {
-            output::save(&target, text.as_bytes(), false)?;
+            tx.stage(&target, text.as_bytes(), false)?;
             notes.push(format!("{} -> {}", input.display(), target.display()));
         }
         None
     } else {
         let text = render()?;
-        save_metadata()?;
-        output::save(path, text.as_bytes(), false)?;
+        tx.stage(path, text.as_bytes(), false)?;
         notes.push(format!("{} -> {}", input.display(), path.display()));
         None
     };
+    tx.commit()?;
     for w in &d.warnings {
         notes.push(format!("{}: {w}", input.display()))
     }
@@ -338,7 +333,12 @@ fn process(a: &Args) -> Result<i32> {
         match batch::expand(spec, a.recursive, *literal, |p| Ok(p.canonicalize()?)) {
             Ok(found) => {
                 scanned |= found.scanned;
-                inputs.extend(found.files.into_iter().filter(|p| taken.insert(p.clone())));
+                inputs.extend(
+                    found
+                        .files
+                        .into_iter()
+                        .filter(|p| taken.insert(output::canonical_key(p.clone()))),
+                );
                 for (path, error) in found.errors {
                     eprintln!("{}: {error}", path.display());
                     failed = true;
@@ -377,17 +377,24 @@ fn process(a: &Args) -> Result<i32> {
             }
         });
         let mut error = None;
+        let mut destination = None;
         for target in (a.query.is_none() && !a.stdout)
             .then_some(&path)
             .into_iter()
             .chain(&meta)
         {
-            match output::absolute(target) {
+            match output::path_key(target) {
                 Ok(absolute) if taken.contains(&absolute) => {
                     error = Some(format!("input/output path collision: {}", target.display()));
                     break;
                 }
-                Ok(_) => {}
+                Ok(key) => {
+                    if destination.as_ref() == Some(&key) {
+                        error = Some(format!("output path collision: {}", target.display()));
+                        break;
+                    }
+                    destination = Some(key);
+                }
                 Err(e) => {
                     error = Some(e.to_string());
                     break;
@@ -410,34 +417,48 @@ fn process(a: &Args) -> Result<i32> {
         .collect();
     let mut write_error = None;
     let names = Mutex::new(stems);
-    parallel::ordered(
-        &plans,
-        parallel::jobs_within(a.jobs, &sizes, a.inflight),
-        |plan| match &plan.error {
-            Some(error) => Completed {
+    let work = |plan: &Plan| match &plan.error {
+        Some(error) => Completed {
+            ok: false,
+            emit: None,
+            notes: vec![format!("{}: {error}", plan.input.display())],
+        },
+        None => recover_document(AssertUnwindSafe(|| convert(a, plan, multi, &taken, &names)))
+            .unwrap_or_else(|e| Completed {
                 ok: false,
                 emit: None,
-                notes: vec![format!("{}: {error}", plan.input.display())],
-            },
-            None => recover_document(AssertUnwindSafe(|| convert(a, plan, multi, &taken, &names)))
-                .unwrap_or_else(|e| Completed {
-                    ok: false,
-                    emit: None,
-                    notes: vec![format!("{}: {e}", plan.input.display())],
-                }),
-        },
-        |done| {
-            failed |= !done.ok;
-            if let Some(text) = done.emit
-                && let Err(e) = io::stdout().lock().write_all(text.as_bytes())
-            {
-                write_error.get_or_insert(e);
-            }
-            for note in done.notes {
-                eprintln!("{note}")
-            }
-        },
-    );
+                notes: vec![format!("{}: {e}", plan.input.display())],
+            }),
+    };
+    let report = |done: Completed| {
+        failed |= !done.ok;
+        if let Some(text) = done.emit
+            && let Err(e) = io::stdout().lock().write_all(text.as_bytes())
+        {
+            write_error.get_or_insert(e);
+        }
+        for note in done.notes {
+            eprintln!("{note}")
+        }
+    };
+    if a.stdout || a.query.is_some() {
+        // Keep full document bodies bounded when writing ordered stdout.
+        parallel::ordered(
+            &plans,
+            parallel::jobs_within(a.jobs, &sizes, a.inflight),
+            work,
+            report,
+        );
+    } else {
+        parallel::files(
+            &plans,
+            parallel::jobs(a.jobs),
+            &sizes,
+            a.inflight,
+            work,
+            report,
+        );
+    }
     if let Some(e) = write_error {
         return Err(e.into());
     }

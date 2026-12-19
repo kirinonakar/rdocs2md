@@ -1,14 +1,10 @@
 use crate::{batch, model::*, render};
 use std::{
-    fs::{self, OpenOptions},
-    io::{Read, Write},
+    fs,
+    io::Read,
     path::{Path, PathBuf},
-    sync::{
-        Mutex,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::Mutex,
 };
-static NEXT: AtomicU64 = AtomicU64::new(0);
 pub fn parent(p: &Path) -> &Path {
     p.parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -89,30 +85,13 @@ fn publish_new(from: &Path, to: &Path) -> std::io::Result<()> {
 fn publish_new(from: &Path, to: &Path) -> std::io::Result<()> {
     fs::hard_link(from, to)
 }
+mod transaction;
+pub use transaction::{Transaction, canonical_key, path_key};
+
 pub fn save(path: &Path, bytes: &[u8], exclusive: bool) -> Result<()> {
-    crate::limits::check_request()?;
-    let tmp = parent(path).join(format!(
-        ".rdocs2md-{}-{}.tmp",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
-    let mut file = OpenOptions::new().create_new(true).write(true).open(&tmp)?;
-    let result = (|| -> Result<()> {
-        file.write_all(bytes)?;
-        file.flush()?;
-        drop(file);
-        crate::limits::check_request()?;
-        if exclusive {
-            publish_new(&tmp, path)?;
-        } else {
-            fs::rename(&tmp, path)?;
-        }
-        Ok(())
-    })();
-    if (exclusive && !cfg!(windows)) || result.is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
-    result
+    let mut tx = Transaction::default();
+    tx.stage(path, bytes, exclusive)?;
+    tx.commit()
 }
 fn relative(from: &Path, to: &Path) -> String {
     let a: Vec<_> = from.components().collect();
@@ -135,52 +114,62 @@ fn relative(from: &Path, to: &Path) -> String {
     p.to_string_lossy().replace('\\', "/")
 }
 pub fn extract(d: &Document, dir: &Path, base: &Path) -> Result<Properties> {
-    crate::limits::check_request()?;
-    fs::create_dir_all(dir)?;
-    let dir = dir.canonicalize()?;
-    let base = base.canonicalize()?;
-    let mut links = Properties::new();
-    for (i, key) in image_sources(d).iter().enumerate() {
+    let mut tx = Transaction::default();
+    let links = tx.extract(d, dir, base)?;
+    tx.commit()?;
+    Ok(links)
+}
+
+impl Transaction {
+    pub fn extract(&mut self, d: &Document, dir: &Path, base: &Path) -> Result<Properties> {
         crate::limits::check_request()?;
-        let Some(b) = d.assets.get(key) else { continue };
-        let Some(ext) = asset_ext(key, b) else {
-            continue;
-        };
-        let mut suffix = 0;
-        loop {
-            let stem = if suffix == 0 {
-                format!("image-{}", i + 1)
-            } else {
-                format!("image-{}-{suffix}", i + 1)
+        fs::create_dir_all(dir)?;
+        let dir = dir.canonicalize()?;
+        let base = base.canonicalize()?;
+        let mut links = Properties::new();
+        for (i, key) in image_sources(d).iter().enumerate() {
+            crate::limits::check_request()?;
+            let Some(b) = d.assets.get(key) else { continue };
+            let Some(ext) = asset_ext(key, b) else {
+                continue;
             };
-            let path = dir.join(format!("{stem}.{ext}"));
-            match fs::symlink_metadata(&path) {
-                Ok(m) => {
-                    if m.file_type().is_file() && m.len() == b.len() as u64 {
-                        let mut existing = Vec::new();
-                        fs::File::open(&path)?
-                            .take(b.len() as u64 + 1)
-                            .read_to_end(&mut existing)?;
-                        if existing == *b {
-                            links.insert(key.clone(), relative(&base, &path));
-                            break;
+            let mut suffix = 0;
+            loop {
+                let stem = if suffix == 0 {
+                    format!("image-{}", i + 1)
+                } else {
+                    format!("image-{}-{suffix}", i + 1)
+                };
+                let path = dir.join(format!("{stem}.{ext}"));
+                match fs::symlink_metadata(&path) {
+                    Ok(m) => {
+                        if m.file_type().is_file() && m.len() == b.len() as u64 {
+                            let mut existing = Vec::new();
+                            fs::File::open(&path)?
+                                .take(b.len() as u64 + 1)
+                                .read_to_end(&mut existing)?;
+                            if existing == *b {
+                                self.reserve(&path)?;
+                                links.insert(key.clone(), relative(&base, &path));
+                                break;
+                            }
+                        }
+                        suffix += 1;
+                        if suffix > 10000 {
+                            return Err("too many image name collisions".into());
                         }
                     }
-                    suffix += 1;
-                    if suffix > 10000 {
-                        return Err("too many image name collisions".into());
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        self.stage(&path, b, true)?;
+                        links.insert(key.clone(), relative(&base, &path));
+                        break;
                     }
+                    Err(e) => return Err(e.into()),
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    save(&path, b, true)?;
-                    links.insert(key.clone(), relative(&base, &path));
-                    break;
-                }
-                Err(e) => return Err(e.into()),
             }
         }
+        Ok(links)
     }
-    Ok(links)
 }
 
 /// Key that carries an inlined `data:` URI for the image source named by `key`.

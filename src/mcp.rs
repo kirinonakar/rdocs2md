@@ -453,13 +453,14 @@ impl Conversion<'_> {
 
     fn image_links(
         &self,
+        tx: &mut output::Transaction,
         document: &Document,
         dir: Option<&Path>,
         base: &Path,
     ) -> Result<Properties> {
         limits::check()?;
         let mut links = if let Some(dir) = dir {
-            output::extract(document, dir, base)?
+            tx.extract(document, dir, base)?
         } else {
             Properties::new()
         };
@@ -487,27 +488,30 @@ impl Conversion<'_> {
         dir: Option<&Path>,
         names: &Mutex<batch::OutputNames>,
     ) -> Result<Value> {
+        let mut tx = output::Transaction::default();
         if self.format == "csv" && document.sections.len() > 1 {
             let files = output::csv_files(document, out, names)?;
             for (path, _) in &files {
                 self.validate_output(path, false)?;
             }
-            self.image_links(document, dir, output::parent(out))?;
+            self.image_links(&mut tx, document, dir, output::parent(out))?;
             let mut paths = Vec::with_capacity(files.len());
             let mut bytes = 0;
             for (path, text) in files {
-                output::save(&path, text.as_bytes(), true)?;
+                tx.stage(&path, text.as_bytes(), true)?;
                 bytes += text.len();
                 paths.push(path);
             }
+            tx.commit()?;
             return Ok(json!({"output_paths":paths,"bytes":bytes,"warnings":document.warnings}));
         }
         if self.format == "csv" {
             self.validate_output(out, false)?;
         }
-        let links = self.image_links(document, dir, output::parent(out))?;
+        let links = self.image_links(&mut tx, document, dir, output::parent(out))?;
         let value = render_with_layout(document, self.format, self.mode, self.layout, &links)?;
-        output::save(out, value.as_bytes(), true)?;
+        tx.stage(out, value.as_bytes(), true)?;
+        tx.commit()?;
         Ok(json!({"output_path":out,"bytes":value.len(),"warnings":document.warnings}))
     }
 }
@@ -617,8 +621,7 @@ fn convert_batch(
     let mut report = BatchReport::default();
     let inputs = batch_inputs(access, args, &mut report)?;
     if !inputs.is_empty() {
-        // Size the pool before parsing starts so that a batch of large inputs
-        // does not run on every core at once.
+        // Each worker reserves its input bytes before parsing.
         let sizes: Vec<u64> = inputs
             .iter()
             .map(|path| fs::metadata(path).map_or(0, |m| m.len()))
@@ -661,7 +664,9 @@ fn convert_batch(
         let offset = report.len();
         parallel::unordered(
             &tasks,
-            parallel::jobs_within(jobs, &sizes, max_bytes),
+            parallel::jobs(jobs),
+            &sizes,
+            max_bytes,
             |(input, out, dir)| {
                 let _budget = budget.enter();
                 if limits::expired() {
@@ -816,7 +821,8 @@ fn call(
             &Mutex::default(),
         )?);
     }
-    let links = conversion.image_links(&document, dir.as_deref(), &access.root)?;
+    let mut tx = output::Transaction::default();
+    let links = conversion.image_links(&mut tx, &document, dir.as_deref(), &access.root)?;
     let content = render_with_layout(
         &document,
         format,
@@ -824,6 +830,7 @@ fn call(
         conversion.layout,
         &links,
     )?;
+    tx.commit()?;
     // Conversion tools keep the document in the text block only; warnings still
     // travel as a second text block, and no body is sent twice.
     Ok(Reply::Report {
